@@ -11,6 +11,11 @@ import { ApplicationAppointment } from '../models/application-appointment.entity
 import { PaymentWebhookEvent } from '../models/payment-webhook-event.entity.js';
 import { GlobalSettings } from '../models/global-settings.entity.js';
 import { GlobalSettingsChange } from '../models/global-settings-change.entity.js';
+import { ProfileAssessment } from '../models/profile-assessment.entity.js';
+import { ApplicationAuditEvent } from '../models/application-audit-event.entity.js';
+import { ApplicationRequirement } from '../models/application-requirement.entity.js';
+import { ApplicationNote } from '../models/application-note.entity.js';
+import { PasswordResetToken } from '../models/password-reset-token.entity.js';
 
 export const AppDataSource = new DataSource({
   type: 'mysql',
@@ -21,6 +26,10 @@ export const AppDataSource = new DataSource({
   database: ENV.db.name,
   synchronize: ENV.nodeEnv === 'development',
   migrationsRun: true,
-  entities: [User, EmailOtp, WorkVisaApplication, Payment, PaymentWebhookEvent, GlobalSettings, GlobalSettingsChange, ApplicationDocument, ApplicationMessage, ApplicationAppointment],
+  entities: [
+    User, EmailOtp, WorkVisaApplication, Payment, PaymentWebhookEvent, GlobalSettings, GlobalSettingsChange,
+    ApplicationDocument, ApplicationMessage, ApplicationAppointment, ProfileAssessment, ApplicationAuditEvent,
+    ApplicationRequirement, ApplicationNote, PasswordResetToken
+  ],
   migrations: ENV.nodeEnv === 'production' ? ['dist/migrations/*.js'] : ['src/migrations/*.ts']
 });

@@ -9,6 +9,8 @@ router.post('/register', controller.register.bind(controller));
 router.post('/login', controller.login.bind(controller));
 router.post('/otp/send', controller.sendOtp.bind(controller));
 router.post('/otp/verify', controller.verifyOtp.bind(controller));
+router.post('/password-reset/request', controller.requestPasswordReset.bind(controller));
+router.post('/password-reset/confirm', controller.resetPassword.bind(controller));
 router.patch('/preferences/language', authMiddleware, controller.updateLanguage.bind(controller));
 
 export default router;

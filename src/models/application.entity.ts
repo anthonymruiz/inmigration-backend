@@ -44,6 +44,9 @@ export class WorkVisaApplication {
   @Column({ type: 'varchar', nullable: true })
   assignedLawyer!: string | null;
 
+  @Column({ type: 'varchar', length: 36, nullable: true })
+  sourceAssessmentId!: string | null;
+
   @Column({ type: 'datetime', nullable: true })
   paymentExpiresAt!: Date | null;
 

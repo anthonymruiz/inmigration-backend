@@ -29,6 +29,12 @@ export class User {
   @Column({ type: 'boolean', default: false })
   emailVerified!: boolean;
 
+  @Column({ type: 'boolean', default: false })
+  accessBlocked!: boolean;
+
+  @Column({ type: 'int', default: 0 })
+  tokenVersion!: number;
+
   @CreateDateColumn({ type: 'datetime' })
   createdAt!: Date;
 

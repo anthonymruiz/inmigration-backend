@@ -15,7 +15,13 @@ import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { GlobalSettings } from '../models/global-settings.entity.js';
 import { GlobalSettingsChange } from '../models/global-settings-change.entity.js';
 import { PaymentWebhookEvent } from '../models/payment-webhook-event.entity.js';
-import { User } from '../models/user.entity.js';
+import { User, UserRole } from '../models/user.entity.js';
+import { ProfileAssessment } from '../models/profile-assessment.entity.js';
+import { ApplicationAuditEvent } from '../models/application-audit-event.entity.js';
+import { ApplicationNote } from '../models/application-note.entity.js';
+import { ApplicationRequirement } from '../models/application-requirement.entity.js';
+import { PasswordResetToken } from '../models/password-reset-token.entity.js';
+import { AuthService } from '../services/auth.service.js';
 import Stripe from 'stripe';
 import { seedAdmin, seedGlobalSettings } from '../scripts/seed.js';
 import { seedDemoApplications } from '../seeds/demo-applications.seed.js';
@@ -27,7 +33,12 @@ const username = `t${testId}`;
 let server: ReturnType<ReturnType<typeof createApp>['listen']>;
 let api: string;
 let userId: string;
+let roleCandidateId = '';
 let applicationId: string;
+let assessmentId = '';
+const auditIdsBefore = new Set<string>();
+const paginationUserIds: string[] = [];
+const accountingPaymentIds: string[] = [];
 const additionalApplicationIds: string[] = [];
 const guestApplicationIds: string[] = [];
 let token: string;
@@ -150,6 +161,9 @@ before(async () => {
   await seedAdmin();
   await seedGlobalSettings();
   await seedDemoApplications();
+  for (const event of await AppDataSource.getRepository(ApplicationAuditEvent).find({ select: { id: true } })) {
+    auditIdsBefore.add(event.id);
+  }
   const app = createApp();
   server = app.listen(0);
   await once(server, 'listening');
@@ -179,6 +193,12 @@ after(async () => {
     if (webhookEventIds.length) {
       await AppDataSource.getRepository(PaymentWebhookEvent).delete(webhookEventIds);
     }
+    if (accountingPaymentIds.length) {
+      await AppDataSource.getRepository(Payment).delete(accountingPaymentIds);
+    }
+    const auditEvents = await AppDataSource.getRepository(ApplicationAuditEvent).find({ select: { id: true } });
+    const newAuditIds = auditEvents.map(event => event.id).filter(id => !auditIdsBefore.has(id));
+    if (newAuditIds.length) await AppDataSource.getRepository(ApplicationAuditEvent).delete(newAuditIds);
   }
   for (const id of guestApplicationIds) {
     const documents = await AppDataSource.getRepository(ApplicationDocument).find({ where: { applicationId: id } });
@@ -188,9 +208,22 @@ after(async () => {
       });
     }
     await AppDataSource.getRepository(ApplicationDocument).delete({ applicationId: id });
+    await AppDataSource.getRepository(ApplicationNote).delete({ applicationId: id });
+    await AppDataSource.getRepository(ApplicationRequirement).delete({ applicationId: id });
+    await AppDataSource.getRepository(ApplicationAuditEvent).delete({ applicationId: id });
     await AppDataSource.getRepository(WorkVisaApplication).delete({ id });
   }
+  if (roleCandidateId && AppDataSource.isInitialized) {
+    await AppDataSource.getRepository(PasswordResetToken).delete({ userId: roleCandidateId });
+    await AppDataSource.getRepository(ProfileAssessment).delete({ userId: roleCandidateId });
+    await AppDataSource.getRepository(User).delete({ id: roleCandidateId });
+  }
+  if (paginationUserIds.length && AppDataSource.isInitialized) {
+    await AppDataSource.getRepository(User).delete(paginationUserIds);
+  }
   if (userId && AppDataSource.isInitialized) {
+    await AppDataSource.getRepository(PasswordResetToken).delete({ userId });
+    await AppDataSource.getRepository(ProfileAssessment).delete({ userId });
     const documents = await AppDataSource.getRepository(ApplicationDocument).find({ where: { userId } });
     for (const document of documents) {
       await unlink(join(process.cwd(), 'uploads', document.storedName)).catch(error => {
@@ -200,11 +233,17 @@ after(async () => {
     await AppDataSource.getRepository(ApplicationDocument).delete({ userId });
     await AppDataSource.getRepository(ApplicationMessage).delete({ senderId: userId });
     if (applicationId) {
+      await AppDataSource.getRepository(ApplicationNote).delete({ applicationId });
+      await AppDataSource.getRepository(ApplicationRequirement).delete({ applicationId });
+      await AppDataSource.getRepository(ApplicationAuditEvent).delete({ applicationId });
       await AppDataSource.getRepository(ApplicationAppointment).delete({ applicationId });
       await AppDataSource.getRepository(Payment).delete({ applicationId });
       await AppDataSource.getRepository(WorkVisaApplication).delete({ id: applicationId });
     }
     for (const id of additionalApplicationIds) {
+      await AppDataSource.getRepository(ApplicationNote).delete({ applicationId: id });
+      await AppDataSource.getRepository(ApplicationRequirement).delete({ applicationId: id });
+      await AppDataSource.getRepository(ApplicationAuditEvent).delete({ applicationId: id });
       await AppDataSource.getRepository(ApplicationAppointment).delete({ applicationId: id });
       await AppDataSource.getRepository(Payment).delete({ applicationId: id });
       await AppDataSource.getRepository(WorkVisaApplication).delete({ id });
@@ -257,6 +296,190 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   assert.equal(adminLogin.response.status, 200);
   adminToken = adminLogin.body.token;
   assert.equal(adminLogin.body.user.role, 'superadmin');
+  const assessment = await request('/assessments', json(token, {
+    destination: 'Estados Unidos',
+    region: 'us',
+    program: 'EB-2 NIW',
+    profession: 'software_engineering',
+    education: 'masters',
+    experience: 7,
+    offer: 'no',
+    language: 'advanced',
+    score: 100,
+    completed: true
+  }));
+  assert.equal(assessment.response.status, 201);
+  assessmentId = assessment.body.id;
+  const assessmentList = await request('/assessments', { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(assessmentList.response.status, 200);
+  assert.equal(assessmentList.body.length, 1);
+  const inaccessibleAssessment = await request(`/assessments/${assessmentId}`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(inaccessibleAssessment.response.status, 403);
+
+  const authService = new AuthService();
+  const roleCandidate = await authService.register(
+    `admin-target-${testId}@example.test`,
+    `candidate_${testId}`,
+    'CandidatePass123'
+  );
+  roleCandidate.emailVerified = true;
+  roleCandidate.tokenVersion = 0;
+  await AppDataSource.getRepository(User).save(roleCandidate);
+  roleCandidateId = roleCandidate.id;
+  const candidateToken = authService.generateToken(roleCandidate);
+  const testUsers = AppDataSource.getRepository(User);
+  for (let index = 0; index < 11; index += 1) {
+    const paginationUser = testUsers.create({
+      username: `page_${testId}_${index}`,
+      email: `page_${testId}_${index}@example.test`,
+      password: 'not-used-for-login',
+      languagePreference: 'en',
+      role: UserRole.USER,
+      emailVerified: true,
+      accessBlocked: false,
+      tokenVersion: 0
+    });
+    await testUsers.save(paginationUser);
+    paginationUserIds.push(paginationUser.id);
+  }
+  const usersPageOne = await request('/admin/users?page=1', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  const usersPageTwo = await request('/admin/users?page=2', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(usersPageOne.response.status, 200);
+  assert.equal(usersPageOne.body.pageSize, 10);
+  assert.ok(usersPageOne.body.totalPages >= 2);
+  assert.equal(usersPageOne.body.items.length, 10);
+  assert.equal(usersPageTwo.body.page, 2);
+  assert.ok(usersPageTwo.body.items.length > 0);
+  assert.equal(
+    usersPageOne.body.items.some((item: { id: string }) =>
+      usersPageTwo.body.items.some((other: { id: string }) => item.id === other.id)),
+    false
+  );
+  assert.equal((await request('/admin/users?page=0', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  })).response.status, 400);
+  const deniedUserSearch = await request('/admin/users?search=' + encodeURIComponent(roleCandidate.username), {
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(deniedUserSearch.response.status, 403);
+  const deniedRoleAssignment = await request(`/admin/users/${roleCandidate.id}/role`, json(token, { role: 'admin' }, 'PATCH'));
+  assert.equal(deniedRoleAssignment.response.status, 403);
+  const candidateSearch = await request('/admin/users?search=' + encodeURIComponent(roleCandidate.username), {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(candidateSearch.response.status, 200);
+  assert.equal(candidateSearch.body.total, 1);
+  assert.equal(candidateSearch.body.items.length, 1);
+  assert.equal(candidateSearch.body.items[0].role, 'user');
+  assert.equal(candidateSearch.body.items[0].accessBlocked, false);
+  assert.equal('password' in candidateSearch.body.items[0], false);
+  const userDetails = await request(`/admin/users/${roleCandidate.id}`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(userDetails.response.status, 200);
+  assert.equal(userDetails.body.id, roleCandidate.id);
+  assert.equal(userDetails.body.applications.length, 0);
+  assert.equal('password' in userDetails.body, false);
+  const promoted = await request(`/admin/users/${roleCandidate.id}/role`, json(adminToken, { role: 'admin' }, 'PATCH'));
+  assert.equal(promoted.response.status, 200);
+  assert.equal(promoted.body.role, 'admin');
+  const administrators = await request(
+    `/admin/users?role=administrators&search=${encodeURIComponent(roleCandidate.username)}`,
+    { headers: { authorization: `Bearer ${adminToken}` } }
+  );
+  assert.equal(administrators.response.status, 200);
+  assert.equal(administrators.body.total, 1);
+  assert.equal(administrators.body.items.length, 1);
+  assert.equal(administrators.body.items[0].role, 'admin');
+  const expiredCandidateSession = await request('/admin/dashboard', {
+    headers: { authorization: `Bearer ${candidateToken}` }
+  });
+  assert.equal(expiredCandidateSession.response.status, 401);
+  const candidateAdminLogin = await request('/auth/login', json(undefined, {
+    login: roleCandidate.username,
+    password: 'CandidatePass123'
+  }));
+  assert.equal(candidateAdminLogin.response.status, 200);
+  assert.equal(candidateAdminLogin.body.user.role, 'admin');
+  assert.equal((await request('/admin/dashboard', {
+    headers: { authorization: `Bearer ${candidateAdminLogin.body.token}` }
+  })).response.status, 200);
+  assert.equal((await request('/admin/users', {
+    headers: { authorization: `Bearer ${candidateAdminLogin.body.token}` }
+  })).response.status, 403);
+  assert.equal((await request(`/admin/users/${roleCandidate.id}`, {
+    headers: { authorization: `Bearer ${candidateAdminLogin.body.token}` }
+  })).response.status, 200);
+  const protectedSuperAdmin = await request(`/admin/users/${adminLogin.body.user.id}/role`,
+    json(adminToken, { role: 'admin' }, 'PATCH'));
+  assert.equal(protectedSuperAdmin.response.status, 409);
+  const invalidSuperAdminAssignment = await request(`/admin/users/${roleCandidate.id}/role`,
+    json(adminToken, { role: 'superadmin' }, 'PATCH'));
+  assert.equal(invalidSuperAdminAssignment.response.status, 400);
+  const demoted = await request(`/admin/users/${roleCandidate.id}/role`, json(adminToken, { role: 'user' }, 'PATCH'));
+  assert.equal(demoted.response.status, 200);
+  assert.equal(demoted.body.role, 'user');
+  const removedAdministrator = await request(
+    `/admin/users?role=administrators&search=${encodeURIComponent(roleCandidate.username)}`,
+    { headers: { authorization: `Bearer ${adminToken}` } }
+  );
+  assert.equal(removedAdministrator.response.status, 200);
+  assert.equal(removedAdministrator.body.total, 0);
+  assert.equal(removedAdministrator.body.items.length, 0);
+  const expiredPromotedSession = await request('/admin/dashboard', {
+    headers: { authorization: `Bearer ${candidateAdminLogin.body.token}` }
+  });
+  assert.equal(expiredPromotedSession.response.status, 401);
+  const candidateApplicantLogin = await request('/auth/login', json(undefined, {
+    login: roleCandidate.username,
+    password: 'CandidatePass123'
+  }));
+  assert.equal(candidateApplicantLogin.response.status, 200);
+  const blockedAccount = await request(`/admin/users/${roleCandidate.id}/access`,
+    json(adminToken, { blocked: true }, 'PATCH'));
+  assert.equal(blockedAccount.response.status, 200);
+  assert.equal(blockedAccount.body.accessBlocked, true);
+  assert.equal((await request('/assessments', {
+    headers: { authorization: `Bearer ${candidateApplicantLogin.body.token}` }
+  })).response.status, 401);
+  assert.equal((await request('/auth/login', json(undefined, {
+    login: roleCandidate.username,
+    password: 'CandidatePass123'
+  }))).response.status, 401);
+  assert.equal((await request(`/admin/users/${roleCandidate.id}/role`,
+    json(adminToken, { role: 'admin' }, 'PATCH'))).response.status, 409);
+  assert.equal((await request(`/admin/users/${adminLogin.body.user.id}/access`,
+    json(adminToken, { blocked: true }, 'PATCH'))).response.status, 409);
+  assert.equal((await request(`/admin/users/${roleCandidate.id}/access`,
+    json(candidateApplicantLogin.body.token, { blocked: false }, 'PATCH'))).response.status, 401);
+  const restoredAccount = await request(`/admin/users/${roleCandidate.id}/access`,
+    json(adminToken, { blocked: false }, 'PATCH'));
+  assert.equal(restoredAccount.response.status, 200);
+  assert.equal(restoredAccount.body.accessBlocked, false);
+  const restoredLogin = await request('/auth/login', json(undefined, {
+    login: roleCandidate.username,
+    password: 'CandidatePass123'
+  }));
+  assert.equal(restoredLogin.response.status, 200);
+  assert.equal((await request('/admin/audit', {
+    headers: { authorization: `Bearer ${restoredLogin.body.token}` }
+  })).response.status, 403);
+  assert.equal((await request(`/assessments/${assessmentId}`, {
+    headers: { authorization: `Bearer ${restoredLogin.body.token}` }
+  })).response.status, 404);
+  const foreignAssessmentLink = await request('/applications', json(restoredLogin.body.token, {
+    destination: 'Estados Unidos',
+    program: 'EB-2 NIW',
+    sourceAssessmentId: assessmentId
+  }));
+  assert.equal(foreignAssessmentLink.response.status, 400);
+
   const deniedAdmin = await request('/admin/dashboard', { headers: { authorization: `Bearer ${token}` } });
   assert.equal(deniedAdmin.response.status, 403);
   const deniedAdminApplications = await request('/applications', { headers: { authorization: `Bearer ${adminToken}` } });
@@ -353,10 +576,12 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   const created = await request('/applications', json(token, {
     destination: 'Estados Unidos',
     program: 'EB-2 NIW',
+    sourceAssessmentId: assessmentId,
     formData: { firstName: 'Test', lastName: 'Applicant' }
   }));
   assert.equal(created.response.status, 201);
   applicationId = created.body.id;
+  assert.equal(created.body.sourceAssessmentId, assessmentId);
   assert.match(created.body.applicationNumber, /^VA-\d{4}-\d{6}$/);
   const invalidProgramUpdate = await request(`/applications/${applicationId}`, {
     method: 'PUT',
@@ -405,6 +630,26 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     } })
   });
   assert.equal(updated.response.status, 200);
+  const dashboardAnalytics = await request('/admin/dashboard', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(dashboardAnalytics.response.status, 200);
+  assert.ok(dashboardAnalytics.body.applicationsByDestination.some(
+    (item: { label: string }) => item.label === 'Estados Unidos'
+  ));
+  assert.ok(dashboardAnalytics.body.applicationsByProgram.some(
+    (item: { label: string }) => item.label === 'EB-2 NIW'
+  ));
+  assert.ok(dashboardAnalytics.body.applicantsByProfession.some(
+    (item: { label: string }) => item.label === 'mental_health'
+  ));
+  assert.ok(dashboardAnalytics.body.applicantsByNationality.some(
+    (item: { label: string }) => item.label === 'Mexico'
+  ));
+  assert.ok(dashboardAnalytics.body.applicantsByEducation.some(
+    (item: { label: string }) => item.label === 'Universidad'
+  ));
+  assert.equal(dashboardAnalytics.body.applicationsByMonth.length, 6);
 
   const prematureSubmit = await request(`/applications/${applicationId}/submit`, json(token, {}));
   assert.equal(prematureSubmit.response.status, 400);
@@ -476,10 +721,41 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     const updatedPublicPrice = await request('/payments/price');
     assert.equal(updatedPublicPrice.response.status, 200);
     assert.equal(updatedPublicPrice.body.applicationPriceCents, testPriceCents);
-    const accountingBeforePayments = await request('/admin/accounting', {
+    const paymentRepository = AppDataSource.getRepository(Payment);
+    for (let index = 0; index < 11; index += 1) {
+      const pagePayment = paymentRepository.create({
+        applicationId,
+        userId,
+        provider: 'mock',
+        status: PaymentStatus.FAILED,
+        stripeSessionId: null,
+        stripePaymentIntentId: null,
+        providerReference: `page_${testId}_${index}`,
+        amount: 100,
+        refundedAmount: 0,
+        currency: 'usd',
+        paidAt: null
+      });
+      await paymentRepository.save(pagePayment);
+      accountingPaymentIds.push(pagePayment.id);
+    }
+    const accountingBeforePayments = await request('/admin/accounting?page=1', {
       headers: { authorization: `Bearer ${adminToken}` }
     });
     assert.equal(accountingBeforePayments.response.status, 200);
+    assert.equal(accountingBeforePayments.body.pageSize, 10);
+    assert.ok(accountingBeforePayments.body.totalPages >= 2);
+    const accountingSecondPage = await request('/admin/accounting?page=2', {
+      headers: { authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(accountingSecondPage.response.status, 200);
+    assert.equal(accountingSecondPage.body.page, 2);
+    assert.ok(accountingSecondPage.body.recentPayments.length > 0);
+    assert.equal(
+      accountingBeforePayments.body.recentPayments.some((payment: { id: string }) =>
+        accountingSecondPage.body.recentPayments.some((other: { id: string }) => payment.id === other.id)),
+      false
+    );
     const mockNetBefore = accountingBeforePayments.body.providerTotals
       .find((total: { provider: string }) => total.provider === 'mock').netAmount;
     const stripeTotalsBefore = accountingBeforePayments.body.providerTotals
@@ -556,6 +832,92 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   const appointments = await request(`/applications/${applicationId}/appointments`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(appointments.response.status, 200);
   assert.equal(appointments.body.length, 1);
+  const createdRequirement = await request(`/applications/${applicationId}/requirements`, json(adminToken, {
+    title: 'Updated employment history',
+    description: 'Upload the signed record from your previous employer.'
+  }));
+  assert.equal(createdRequirement.response.status, 201);
+  const applicantRequirements = await request(`/applications/${applicationId}/requirements`, {
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(applicantRequirements.response.status, 200);
+  assert.equal(applicantRequirements.body[0].title, 'Updated employment history');
+  const completedRequirement = await request(
+    `/applications/${applicationId}/requirements/${createdRequirement.body.id}`,
+    json(adminToken, { status: 'completed' }, 'PATCH')
+  );
+  assert.equal(completedRequirement.response.status, 200);
+  assert.equal(completedRequirement.body.status, 'completed');
+  const privateRequirementEdit = await request(
+    `/applications/${applicationId}/requirements/${createdRequirement.body.id}`,
+    json(token, { status: 'pending' }, 'PATCH')
+  );
+  assert.equal(privateRequirementEdit.response.status, 403);
+
+  const noteText = `Private review note ${testId}`;
+  const internalNote = await request(`/admin/applications/${applicationId}/internal-notes`, json(adminToken, {
+    note: noteText
+  }));
+  assert.equal(internalNote.response.status, 201);
+  assert.equal(internalNote.body.note, noteText);
+  const deniedInternalNotes = await request(`/admin/applications/${applicationId}/internal-notes`, {
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(deniedInternalNotes.response.status, 403);
+  const publicEvents = await request(`/applications/${applicationId}/events`, {
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(publicEvents.response.status, 200);
+  assert.ok(publicEvents.body.some((event: { action: string }) => event.action === 'appointment_scheduled'));
+  assert.equal(publicEvents.body.some((event: { action: string }) => event.action === 'internal_note_added'), false);
+  const auditLog = await request('/admin/audit', { headers: { authorization: `Bearer ${adminToken}` } });
+  assert.equal(auditLog.response.status, 200);
+  assert.ok(auditLog.body.items.some((event: { action: string }) => event.action === 'user_role_changed'));
+  assert.ok(auditLog.body.items.some((event: { action: string; actorUsername: string }) =>
+    event.action === 'user_role_changed' && event.actorUsername === 'admin'));
+  assert.ok(auditLog.body.items.some((event: { action: string }) => event.action === 'internal_note_added'));
+  assert.equal(JSON.stringify(auditLog.body).includes(noteText), false);
+  assert.equal(auditLog.body.pageSize, 50);
+  const applicationUserDetails = await request(`/admin/users/${userId}`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(applicationUserDetails.response.status, 200);
+  assert.ok(applicationUserDetails.body.applications.some((item: { id: string }) => item.id === applicationId));
+  assert.ok(applicationUserDetails.body.assessments.some((item: { id: string }) => item.id === assessmentId));
+  assert.equal('password' in applicationUserDetails.body, false);
+
+  const noteFilter = new URLSearchParams({
+    applicationId,
+    action: 'internal_note_added',
+    actorUsername: 'adm'
+  });
+  const filteredAudit = await request(`/admin/audit?${noteFilter}`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(filteredAudit.response.status, 200);
+  assert.equal(filteredAudit.body.total, 1);
+  assert.equal(filteredAudit.body.items[0].action, 'internal_note_added');
+  const noteDay = String(filteredAudit.body.items[0].createdAt).slice(0, 10);
+  const dateFilteredAudit = await request(`/admin/audit?${new URLSearchParams({
+    applicationId,
+    action: 'internal_note_added',
+    actorUsername: 'admin',
+    dateFrom: noteDay,
+    dateTo: noteDay
+  })}`, { headers: { authorization: `Bearer ${adminToken}` } });
+  assert.equal(dateFilteredAudit.response.status, 200);
+  assert.equal(dateFilteredAudit.body.total, 1);
+  assert.equal((await request('/admin/audit?action=unknown_action', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  })).response.status, 400);
+  assert.equal((await request('/admin/audit?dateFrom=2026-12-26&dateTo=2026-12-25', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  })).response.status, 400);
+  const blockedAudit = await request('/admin/audit?action=user_access_blocked&actorUsername=admin', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(blockedAudit.response.status, 200);
+  assert.ok(blockedAudit.body.items.some((event: { entityId: string }) => event.entityId === roleCandidateId));
 
   const adminList = await request('/admin/applications?search=' + encodeURIComponent(username), {
     headers: { authorization: `Bearer ${adminToken}` }
@@ -657,6 +1019,80 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   const me = await request('/applications', { headers: { authorization: `Bearer ${token}` } });
   assert.equal(me.response.status, 200);
   assert.ok(me.body.some((application: WorkVisaApplication) => application.id === applicationId));
+
+  const previousNodeEnv = ENV.nodeEnv;
+  const previousSmtpHost = ENV.smtpHost;
+  const originalLog = console.log;
+  let resetOutput = '';
+  try {
+    ENV.nodeEnv = 'development';
+    ENV.smtpHost = '';
+    console.log = (...args: unknown[]) => {
+      const line = args.map(String).join(' ');
+      if (line.startsWith('[PASSWORD RESET]')) resetOutput = line;
+    };
+    const resetRequest = await request('/auth/password-reset/request', json(undefined, { email, language: 'en' }));
+    assert.equal(resetRequest.response.status, 202);
+    assert.match(resetRequest.body.message, /If an account matches/);
+    const tokenMatch = resetOutput.match(/#([a-f0-9]{64})$/);
+    assert.ok(tokenMatch);
+    const invalidPassword = await request('/auth/password-reset/confirm', json(undefined, {
+      token: tokenMatch[1],
+      password: 'short'
+    }));
+    assert.equal(invalidPassword.response.status, 400);
+    const reset = await request('/auth/password-reset/confirm', json(undefined, {
+      token: tokenMatch[1],
+      password: 'NewSafePass456'
+    }));
+    assert.equal(reset.response.status, 200);
+    assert.equal((await request('/applications', { headers: { authorization: `Bearer ${token}` } })).response.status, 401);
+    const replay = await request('/auth/password-reset/confirm', json(undefined, {
+      token: tokenMatch[1],
+      password: 'AnotherSafePass789'
+    }));
+    assert.equal(replay.response.status, 400);
+    const oldPasswordLogin = await request('/auth/login', json(undefined, { login: email, password: 'SafeTestPass123' }));
+    assert.equal(oldPasswordLogin.response.status, 401);
+    const newPasswordLogin = await request('/auth/login', json(undefined, { login: email, password: 'NewSafePass456' }));
+    assert.equal(newPasswordLogin.response.status, 200);
+    token = newPasswordLogin.body.token;
+    const unknownEmailReset = await request('/auth/password-reset/request', json(undefined, {
+      email: `unknown-${testId}@example.test`,
+      language: 'en'
+    }));
+    assert.equal(unknownEmailReset.response.status, 202);
+    assert.equal(unknownEmailReset.body.message, resetRequest.body.message);
+  } finally {
+    console.log = originalLog;
+    ENV.nodeEnv = previousNodeEnv;
+    ENV.smtpHost = previousSmtpHost;
+  }
+
+  const auditPageApplicationId = `00000000-0000-4000-8000-${testId}0000`;
+  const auditRepository = AppDataSource.getRepository(ApplicationAuditEvent);
+  await auditRepository.save(Array.from({ length: 51 }, (_, index) => auditRepository.create({
+    applicationId: auditPageApplicationId,
+    actorId: adminLogin.body.user.id,
+    action: 'user_role_changed',
+    entityType: 'user',
+    entityId: roleCandidateId,
+    details: { paginationFixture: index },
+    visibleToApplicant: false
+  })));
+  const auditPageOne = await request(`/admin/audit?applicationId=${auditPageApplicationId}&page=1`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  const auditPageTwo = await request(`/admin/audit?applicationId=${auditPageApplicationId}&page=2`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(auditPageOne.response.status, 200);
+  assert.equal(auditPageOne.body.items.length, 50);
+  assert.equal(auditPageOne.body.total, 51);
+  assert.equal(auditPageOne.body.totalPages, 2);
+  assert.equal(auditPageTwo.body.items.length, 1);
+  assert.equal(auditPageTwo.body.page, 2);
+  assert.notEqual(auditPageOne.body.items[0].id, auditPageTwo.body.items[0].id);
 });
 
 test('anonymous application drafts can autosave, upload documents and be claimed by an account', async () => {

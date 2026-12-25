@@ -3,6 +3,38 @@ import 'dotenv/config';
 const nodeEnv = process.env.NODE_ENV || 'development';
 const configuredPaymentMode = process.env.PAYMENT_MODE || (nodeEnv === 'production' ? 'stripe' : 'mock');
 const paymentExpiryDays = Number(process.env.APPLICATION_PAYMENT_EXPIRY_DAYS || 14);
+const jwtSecret = process.env.JWT_SECRET || 'development-secret';
+const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:4200').replace(/\/+$/, '');
+const stripeSecretKey = process.env.STRIPE_SECRET_KEY || '';
+const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
+const smtpHost = process.env.SMTP_HOST || '';
+const smtpPort = Number(process.env.SMTP_PORT || 587);
+const smtpUser = process.env.SMTP_USER || '';
+const smtpPass = process.env.SMTP_PASS || '';
+const smtpFrom = process.env.SMTP_FROM || smtpUser;
+const otpEnabledValue = (process.env.OTP_ENABLED || 'false').toLowerCase();
+
+export function validateProductionSettings(settings: {
+  jwtSecret: string;
+  stripeSecretKey: string;
+  stripeWebhookSecret: string;
+  smtpHost: string;
+  smtpFrom: string;
+  frontendUrl: string;
+}): void {
+  if (settings.jwtSecret.length < 32 || ['development-secret', 'change-this-secret'].includes(settings.jwtSecret)) {
+    throw new Error('Production requires a unique JWT_SECRET with at least 32 characters');
+  }
+  if (!settings.stripeSecretKey || !settings.stripeWebhookSecret) {
+    throw new Error('Production requires STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET');
+  }
+  if (!settings.smtpHost || !settings.smtpFrom) {
+    throw new Error('Production requires SMTP_HOST and SMTP_FROM (or SMTP_USER) for account recovery');
+  }
+  if (!settings.frontendUrl.startsWith('https://')) {
+    throw new Error('Production FRONTEND_URL must use HTTPS');
+  }
+}
 
 if (configuredPaymentMode !== 'mock' && configuredPaymentMode !== 'stripe') {
   throw new Error('PAYMENT_MODE must be either "mock" or "stripe"');
@@ -12,6 +44,15 @@ if (!Number.isInteger(paymentExpiryDays) || paymentExpiryDays < 1 || paymentExpi
 }
 if (nodeEnv === 'production' && configuredPaymentMode === 'mock') {
   throw new Error('Mock payments are not allowed in production');
+}
+if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535) {
+  throw new Error('SMTP_PORT must be an integer between 1 and 65535');
+}
+if (otpEnabledValue !== 'true' && otpEnabledValue !== 'false') {
+  throw new Error('OTP_ENABLED must be either "true" or "false"');
+}
+if (nodeEnv === 'production') {
+  validateProductionSettings({ jwtSecret, stripeSecretKey, stripeWebhookSecret, smtpHost, smtpFrom, frontendUrl });
 }
 const paymentMode: 'mock' | 'stripe' = configuredPaymentMode === 'mock' ? 'mock' : 'stripe';
 
@@ -25,13 +66,18 @@ export const ENV = {
     pass: process.env.DB_PASS || '',
     name: process.env.DB_NAME || 'inmigration'
   },
-  jwtSecret: process.env.JWT_SECRET || 'development-secret',
+  jwtSecret,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '8h',
-  otpEnabled: (process.env.OTP_ENABLED || 'false').toLowerCase() === 'true',
+  otpEnabled: otpEnabledValue === 'true',
   otpExpirationMinutes: Number(process.env.OTP_EXPIRATION_MINUTES || 10),
   paymentMode,
   paymentExpiryDays,
-  stripeSecretKey: process.env.STRIPE_SECRET_KEY || '',
-  stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || '',
-  frontendUrl: process.env.FRONTEND_URL || 'http://localhost:4200'
+  stripeSecretKey,
+  stripeWebhookSecret,
+  frontendUrl,
+  smtpHost,
+  smtpPort,
+  smtpUser,
+  smtpPass,
+  smtpFrom
 };

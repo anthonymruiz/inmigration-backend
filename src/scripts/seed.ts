@@ -8,7 +8,16 @@ import { seedDemoApplications } from '../seeds/demo-applications.seed.js';
 
 export async function seedAdmin() {
   const repository = AppDataSource.getRepository(User);
-  const existing = await repository.findOne({ where: [{ username: 'admin' }, { role: UserRole.SUPERADMIN }] });
+  const seededAdmin = await repository.findOne({ where: { username: 'admin' } });
+  if (seededAdmin) {
+    if (seededAdmin.role !== UserRole.SUPERADMIN) {
+      seededAdmin.role = UserRole.SUPERADMIN;
+      seededAdmin.tokenVersion += 1;
+      await repository.save(seededAdmin);
+    }
+    return seededAdmin;
+  }
+  const existing = await repository.findOne({ where: { role: UserRole.SUPERADMIN } });
   if (existing) return existing;
   return repository.save(repository.create({
     username: 'admin',

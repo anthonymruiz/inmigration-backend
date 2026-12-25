@@ -5,6 +5,7 @@ import { IsNull } from 'typeorm';
 import { AuthRequest } from '../middlewares/auth.middleware.js';
 import { ApplicationStatus, WorkVisaApplication } from '../models/application.entity.js';
 import { ApplicationDocument } from '../models/application-document.entity.js';
+import { ProfileAssessment } from '../models/profile-assessment.entity.js';
 import {
   findBlockingApplication,
   isSupportedProgram,
@@ -147,6 +148,10 @@ export class ApplicationController {
       && (!req.body.formData || typeof req.body.formData !== 'object' || Array.isArray(req.body.formData))) {
       return res.status(400).json({ error: 'Application details must be an object' });
     }
+    if (req.body.sourceAssessmentId !== undefined && req.body.sourceAssessmentId !== null
+      && typeof req.body.sourceAssessmentId !== 'string') {
+      return res.status(400).json({ error: 'Source assessment is invalid' });
+    }
     const destination = typeof req.body.destination === 'string' ? req.body.destination.trim() : '';
     if (destination && !isSupportedWorkDestination(destination)) {
       return res.status(400).json({ error: 'Select a supported work-visa destination' });
@@ -159,6 +164,11 @@ export class ApplicationController {
     const result = await AppDataSource.transaction(async manager => {
       const userId = req.auth!.sub;
       if (!await lockApplicant(manager, userId)) return { kind: 'missing-user' as const };
+      const sourceAssessmentId = typeof req.body.sourceAssessmentId === 'string'
+        ? req.body.sourceAssessmentId.trim() || null : null;
+      if (sourceAssessmentId && !await manager.getRepository(ProfileAssessment).exist({
+        where: { id: sourceAssessmentId, userId }
+      })) return { kind: 'invalid-assessment' as const };
       const duplicate = await findBlockingApplication(manager, userId, destination);
       if (duplicate) return { kind: 'duplicate' as const, duplicate };
 
@@ -171,6 +181,7 @@ export class ApplicationController {
         status: ApplicationStatus.DRAFT,
         destination,
         program,
+        sourceAssessmentId,
         formData: req.body.formData && typeof req.body.formData === 'object' && !Array.isArray(req.body.formData)
           ? req.body.formData
           : {},
@@ -179,6 +190,7 @@ export class ApplicationController {
       return { kind: 'created' as const, application };
     });
     if (result.kind === 'missing-user') return res.status(404).json({ error: 'Applicant not found' });
+    if (result.kind === 'invalid-assessment') return res.status(400).json({ error: 'Source assessment is invalid' });
     if (result.kind === 'duplicate') {
       return res.status(409).json({
         error: 'An application for this destination is already open or approved',
@@ -200,6 +212,10 @@ export class ApplicationController {
     if (req.body.formData !== undefined
       && (!req.body.formData || typeof req.body.formData !== 'object' || Array.isArray(req.body.formData))) {
       return res.status(400).json({ error: 'Application details must be an object' });
+    }
+    if (req.body.sourceAssessmentId !== undefined && req.body.sourceAssessmentId !== null
+      && typeof req.body.sourceAssessmentId !== 'string') {
+      return res.status(400).json({ error: 'Source assessment is invalid' });
     }
 
     const result = await AppDataSource.transaction(async manager => {
@@ -226,10 +242,17 @@ export class ApplicationController {
 
       const program = typeof req.body.program === 'string' ? req.body.program.trim() : application.program;
       if (program && !isSupportedProgram(destination, program)) return { kind: 'invalid-program' as const };
+      const sourceAssessmentId = req.body.sourceAssessmentId === undefined
+        ? application.sourceAssessmentId
+        : typeof req.body.sourceAssessmentId === 'string' ? req.body.sourceAssessmentId.trim() || null : null;
+      if (sourceAssessmentId && !await manager.getRepository(ProfileAssessment).exist({
+        where: { id: sourceAssessmentId, userId }
+      })) return { kind: 'invalid-assessment' as const };
 
       Object.assign(application, {
         destination,
         program,
+        sourceAssessmentId,
         formData: req.body.formData && typeof req.body.formData === 'object' && !Array.isArray(req.body.formData)
           ? req.body.formData
           : application.formData
@@ -246,6 +269,9 @@ export class ApplicationController {
     }
     if (result.kind === 'invalid-program') {
       return res.status(400).json({ error: 'Select a visa program available for the destination' });
+    }
+    if (result.kind === 'invalid-assessment') {
+      return res.status(400).json({ error: 'Source assessment is invalid' });
     }
     if (result.kind === 'duplicate') {
       return res.status(409).json({

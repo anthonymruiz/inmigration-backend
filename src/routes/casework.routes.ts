@@ -4,6 +4,9 @@ import { AuthRequest, adminMiddleware, authMiddleware } from '../middlewares/aut
 import { ApplicationAppointment } from '../models/application-appointment.entity.js';
 import { ApplicationMessage } from '../models/application-message.entity.js';
 import { WorkVisaApplication } from '../models/application.entity.js';
+import { ApplicationAuditEvent } from '../models/application-audit-event.entity.js';
+import { ApplicationRequirement } from '../models/application-requirement.entity.js';
+import { recordAudit } from '../services/audit.service.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -55,13 +58,119 @@ router.post('/:applicationId/appointments', adminMiddleware, async (req: AuthReq
   if (!req.body.scheduledAt || Number.isNaN(scheduledAt.getTime()) || scheduledAt <= new Date()) {
     return res.status(400).json({ error: 'Appointment date must be in the future' });
   }
-  const repository = AppDataSource.getRepository(ApplicationAppointment);
-  const appointment = await repository.save(repository.create({
-    applicationId,
-    scheduledAt,
-    notes: typeof req.body.notes === 'string' ? req.body.notes.slice(0, 500) : null
-  }));
+  const appointment = await AppDataSource.transaction(async manager => {
+    const repository = manager.getRepository(ApplicationAppointment);
+    const saved = await repository.save(repository.create({
+      applicationId,
+      scheduledAt,
+      notes: typeof req.body.notes === 'string' ? req.body.notes.slice(0, 500) : null
+    }));
+    await recordAudit(manager, {
+      applicationId,
+      actorId: req.auth!.sub,
+      action: 'appointment_scheduled',
+      entityType: 'appointment',
+      entityId: saved.id,
+      details: { scheduledAt: saved.scheduledAt.toISOString() },
+      visibleToApplicant: true
+    });
+    return saved;
+  });
   return res.status(201).json(appointment);
+});
+
+router.get('/:applicationId/requirements', async (req: AuthRequest, res) => {
+  const applicationId = String(req.params.applicationId);
+  if (!await canAccess(applicationId, req)) return res.status(404).json({ error: 'Application not found' });
+  const requirements = await AppDataSource.getRepository(ApplicationRequirement).find({
+    where: { applicationId, archived: false },
+    order: { createdAt: 'ASC' }
+  });
+  return res.json(requirements);
+});
+
+router.post('/:applicationId/requirements', adminMiddleware, async (req: AuthRequest, res) => {
+  const applicationId = String(req.params.applicationId);
+  if (!await canAccess(applicationId, req)) return res.status(404).json({ error: 'Application not found' });
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  if (!title || title.length > 150 || description.length > 2000) {
+    return res.status(400).json({ error: 'Requirement title must contain 1 to 150 characters and description no more than 2000' });
+  }
+  const requirement = await AppDataSource.transaction(async manager => {
+    const repository = manager.getRepository(ApplicationRequirement);
+    const saved = await repository.save(repository.create({
+      applicationId,
+      title,
+      description: description || null,
+      status: 'pending',
+      archived: false,
+      createdBy: req.auth!.sub,
+      updatedBy: req.auth!.sub
+    }));
+    await recordAudit(manager, {
+      applicationId,
+      actorId: req.auth!.sub,
+      action: 'requirement_created',
+      entityType: 'requirement',
+      entityId: saved.id,
+      details: { title: saved.title }
+    });
+    return saved;
+  });
+  return res.status(201).json(requirement);
+});
+
+router.patch('/:applicationId/requirements/:requirementId', adminMiddleware, async (req: AuthRequest, res) => {
+  const applicationId = String(req.params.applicationId);
+  if (!await canAccess(applicationId, req)) return res.status(404).json({ error: 'Application not found' });
+  const repository = AppDataSource.getRepository(ApplicationRequirement);
+  const requirement = await repository.findOne({
+    where: { id: String(req.params.requirementId), applicationId, archived: false }
+  });
+  if (!requirement) return res.status(404).json({ error: 'Requirement not found' });
+  const { title, description, status } = req.body ?? {};
+  if (title !== undefined && (typeof title !== 'string' || !title.trim() || title.trim().length > 150)) {
+    return res.status(400).json({ error: 'Requirement title must contain 1 to 150 characters' });
+  }
+  if (description !== undefined && (typeof description !== 'string' || description.trim().length > 2000)) {
+    return res.status(400).json({ error: 'Requirement description must not exceed 2000 characters' });
+  }
+  if (status !== undefined && status !== 'pending' && status !== 'completed') {
+    return res.status(400).json({ error: 'Requirement status must be pending or completed' });
+  }
+  if (req.body?.archived !== undefined && typeof req.body.archived !== 'boolean') {
+    return res.status(400).json({ error: 'Archived must be a boolean' });
+  }
+  if (title !== undefined) requirement.title = title.trim();
+  if (description !== undefined) requirement.description = description.trim() || null;
+  if (status !== undefined) requirement.status = status;
+  if (req.body?.archived !== undefined) requirement.archived = req.body.archived;
+  requirement.updatedBy = req.auth!.sub;
+  const saved = await AppDataSource.transaction(async manager => {
+    const updated = await manager.getRepository(ApplicationRequirement).save(requirement);
+    await recordAudit(manager, {
+      applicationId,
+      actorId: req.auth!.sub,
+      action: 'requirement_updated',
+      entityType: 'requirement',
+      entityId: updated.id,
+      details: { title: updated.title, status: updated.status }
+    });
+    return updated;
+  });
+  return res.json(saved);
+});
+
+router.get('/:applicationId/events', async (req: AuthRequest, res) => {
+  const applicationId = String(req.params.applicationId);
+  if (!await canAccess(applicationId, req)) return res.status(404).json({ error: 'Application not found' });
+  const events = await AppDataSource.getRepository(ApplicationAuditEvent).find({
+    where: { applicationId, visibleToApplicant: true },
+    order: { createdAt: 'ASC' },
+    select: { id: true, action: true, details: true, createdAt: true }
+  });
+  return res.json(events);
 });
 
 export default router;

@@ -6,6 +6,12 @@ import { User } from '../models/user.entity.js';
 import { AuthService } from '../services/auth.service.js';
 import { OtpConfigurationError, OtpDeliveryError, OtpRateLimitError, OtpService } from '../services/otp.service.js';
 import { AuthRequest } from '../middlewares/auth.middleware.js';
+import { createHash, randomBytes } from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import nodemailer from 'nodemailer';
+import { IsNull } from 'typeorm';
+import { PasswordResetToken } from '../models/password-reset-token.entity.js';
+import { validatePassword } from '../services/password-validation.js';
 
 const authService = new AuthService();
 const otpService = new OtpService();
@@ -103,5 +109,95 @@ export class AuthController {
     const result = await AppDataSource.getRepository(User).update({ id: req.auth!.sub }, { languagePreference: language });
     if (!result.affected) return res.status(404).json({ error: 'User not found' });
     return res.json({ languagePreference: language });
+  }
+
+  async requestPasswordReset(req: Request, res: Response) {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'A valid email address is required' });
+    }
+    const genericResponse = {
+      message: t(req.body?.language === 'es' ? 'es' : 'en', 'passwordResetRequestAccepted')
+    };
+    const userRepository = AppDataSource.getRepository(User);
+    const user = await userRepository.findOne({ where: { email } });
+    if (!user) return res.status(202).json(genericResponse);
+
+    const tokenRepository = AppDataSource.getRepository(PasswordResetToken);
+    const latest = await tokenRepository.findOne({
+      where: { userId: user.id },
+      order: { createdAt: 'DESC' }
+    });
+    if (latest && Date.now() - latest.createdAt.getTime() < 60_000) {
+      return res.status(202).json(genericResponse);
+    }
+
+    const token = randomBytes(32).toString('hex');
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    await tokenRepository.update({ userId: user.id, usedAt: IsNull() }, { usedAt: new Date() });
+    const resetToken = await tokenRepository.save(tokenRepository.create({
+      userId: user.id,
+      tokenHash,
+      expiresAt: new Date(Date.now() + 15 * 60_000),
+      usedAt: null
+    }));
+    const resetUrl = `${ENV.frontendUrl}/auth/reset-password#${token}`;
+    try {
+      if (ENV.smtpHost) {
+        const transporter = nodemailer.createTransport({
+          host: ENV.smtpHost,
+          port: ENV.smtpPort,
+          auth: ENV.smtpUser ? { user: ENV.smtpUser, pass: ENV.smtpPass } : undefined
+        });
+        const language = user.languagePreference === 'es' ? 'es' : 'en';
+        await transporter.sendMail({
+          from: ENV.smtpFrom,
+          to: user.email,
+          subject: t(language, 'passwordResetEmailSubject'),
+          text: t(language, 'passwordResetEmailBody').replace('{url}', resetUrl)
+        });
+      } else if (ENV.nodeEnv === 'development') {
+        console.log(`[PASSWORD RESET] ${user.email}: ${resetUrl}`);
+      } else {
+        throw new Error('Password recovery requires SMTP configuration');
+      }
+    } catch (error) {
+      await tokenRepository.delete({ id: resetToken.id });
+      console.error('[PASSWORD RESET] Email delivery failed:', error instanceof Error ? error.message : error);
+      return res.status(202).json(genericResponse);
+    }
+    return res.status(202).json(genericResponse);
+  }
+
+  async resetPassword(req: Request, res: Response) {
+    const token = typeof req.body?.token === 'string' ? req.body.token : '';
+    const password = req.body?.password;
+    if (!/^[a-f0-9]{64}$/.test(token)) return res.status(400).json({ error: 'Invalid or expired reset link' });
+    try {
+      validatePassword(password);
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid password' });
+    }
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    const result = await AppDataSource.transaction(async manager => {
+      const resetRepository = manager.getRepository(PasswordResetToken);
+      const resetToken = await resetRepository.findOne({
+        where: { tokenHash },
+        lock: { mode: 'pessimistic_write' }
+      });
+      if (!resetToken || resetToken.usedAt || resetToken.expiresAt.getTime() <= Date.now()) return 'invalid' as const;
+      const user = await manager.getRepository(User).findOne({
+        where: { id: resetToken.userId },
+        lock: { mode: 'pessimistic_write' }
+      });
+      if (!user) return 'invalid' as const;
+      user.password = await bcrypt.hash(password, 10);
+      user.tokenVersion += 1;
+      await manager.getRepository(User).save(user);
+      await resetRepository.update({ userId: user.id, usedAt: IsNull() }, { usedAt: new Date() });
+      return 'updated' as const;
+    });
+    if (result === 'invalid') return res.status(400).json({ error: 'Invalid or expired reset link' });
+    return res.json({ message: t(req.body?.language === 'es' ? 'es' : 'en', 'passwordResetSuccess') });
   }
 }

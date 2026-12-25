@@ -10,6 +10,8 @@ import documentRoutes from './routes/document.routes.js';
 import caseworkRoutes from './routes/casework.routes.js';
 import publicTrackingRoutes from './routes/public-tracking.routes.js';
 import publicSettingsRoutes from './routes/public-settings.routes.js';
+import assessmentRoutes from './routes/assessment.routes.js';
+import { AppDataSource } from './config/database.js';
 
 export function createApp() {
   const app = express();
@@ -20,7 +22,17 @@ export function createApp() {
   );
   app.use(express.json());
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
+  app.get('/api/ready', async (_req, res) => {
+    try {
+      await AppDataSource.query('SELECT 1');
+      return res.json({ status: 'ready' });
+    } catch (error) {
+      console.error('[READINESS CHECK] Database unavailable:', error instanceof Error ? error.message : error);
+      return res.status(503).json({ status: 'not_ready', dependency: 'database' });
+    }
+  });
   app.use('/api/auth', authRoutes);
+  app.use('/api/assessments', assessmentRoutes);
   app.use('/api/public', publicTrackingRoutes);
   app.use('/api/public/settings', publicSettingsRoutes);
   app.use('/api/admin', adminRoutes);

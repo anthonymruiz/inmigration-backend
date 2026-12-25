@@ -9,7 +9,11 @@ const messages: Record<string, Record<string, string>> = {
     otpEmailSubject: 'Inmigration verification code',
     otpEmailBody: 'Your verification code is {code}',
     otpRateLimit: 'Wait {seconds} seconds before requesting another code.',
-    otpDisabled: 'OTP verification is disabled'
+    otpDisabled: 'OTP verification is disabled',
+    passwordResetRequestAccepted: 'If an account matches that email, a reset link will be sent shortly.',
+    passwordResetEmailSubject: 'Reset your Inmigration password',
+    passwordResetEmailBody: 'Use this link to reset your password within 15 minutes: {url}',
+    passwordResetUnavailable: 'Password recovery email is temporarily unavailable. Please try again later.'
   },
   es: {
     registered: 'Usuario registrado exitosamente',
@@ -21,7 +25,11 @@ const messages: Record<string, Record<string, string>> = {
     otpEmailSubject: 'Código de verificación de Inmigration',
     otpEmailBody: 'Tu código de verificación es {code}',
     otpRateLimit: 'Espera {seconds} segundos antes de solicitar otro código.',
-    otpDisabled: 'La verificación OTP está desactivada'
+    otpDisabled: 'La verificación OTP está desactivada',
+    passwordResetRequestAccepted: 'Si existe una cuenta con ese correo, recibirás un enlace para restablecer la contraseña.',
+    passwordResetEmailSubject: 'Restablece tu contraseña de Inmigration',
+    passwordResetEmailBody: 'Usa este enlace para restablecer tu contraseña en los próximos 15 minutos: {url}',
+    passwordResetUnavailable: 'El correo de recuperación no está disponible temporalmente. Inténtalo más tarde.'
   }
 };
 

@@ -4,18 +4,233 @@ import { AppDataSource } from '../config/database.js';
 import { User } from '../models/user.entity.js';
 import { ApplicationStatus, WorkVisaApplication } from '../models/application.entity.js';
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
-import { AuthRequest, adminMiddleware, authMiddleware } from '../middlewares/auth.middleware.js';
+import { AuthRequest, adminMiddleware, authMiddleware, superAdminMiddleware } from '../middlewares/auth.middleware.js';
 import { findBlockingApplication, lockApplicant } from '../services/application-rules.js';
 import { GlobalSettings } from '../models/global-settings.entity.js';
 import { GlobalSettingsChange } from '../models/global-settings-change.entity.js';
+import { UserRole } from '../models/user.entity.js';
+import { ApplicationAuditEvent } from '../models/application-audit-event.entity.js';
+import { ApplicationNote } from '../models/application-note.entity.js';
+import { ProfileAssessment } from '../models/profile-assessment.entity.js';
+import { recordAudit } from '../services/audit.service.js';
 
 const router = Router();
 const adminApplicationPageSize = 10;
+const adminUserPageSize = 10;
+const adminAuditPageSize = 50;
+const adminAccountingPageSize = 10;
+const auditActions = new Set([
+  'user_role_changed',
+  'user_access_blocked',
+  'user_access_unblocked',
+  'application_status_changed',
+  'application_assignee_changed',
+  'internal_note_added',
+  'site_settings_updated',
+  'application_price_changed',
+  'appointment_scheduled',
+  'requirement_created',
+  'requirement_updated'
+]);
 router.use(authMiddleware, adminMiddleware);
 
-router.get('/users', async (_req, res) => {
-  const users = await AppDataSource.getRepository(User).find({ order: { createdAt: 'DESC' } });
-  res.json(users.map(({ password, ...user }) => user));
+router.use('/settings', superAdminMiddleware);
+router.use('/audit', superAdminMiddleware);
+
+router.get('/users', superAdminMiddleware, async (req, res) => {
+  const rawPage = req.query.page;
+  const page = rawPage === undefined ? 1 : typeof rawPage === 'string' ? Number(rawPage) : Number.NaN;
+  const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+  const role = typeof req.query.role === 'string' ? req.query.role : '';
+  if (!Number.isSafeInteger(page) || page < 1) {
+    return res.status(400).json({ error: 'Page must be a positive integer' });
+  }
+  if (search.length > 100) return res.status(400).json({ error: 'Search must not exceed 100 characters' });
+  if (role && role !== 'administrators') return res.status(400).json({ error: 'Unsupported user filter' });
+  const query = AppDataSource.getRepository(User).createQueryBuilder('user')
+    .select([
+      'user.id', 'user.username', 'user.email', 'user.role',
+      'user.languagePreference', 'user.emailVerified', 'user.accessBlocked', 'user.createdAt'
+    ])
+    .orderBy('user.createdAt', 'DESC')
+    .addOrderBy('user.id', 'DESC');
+  if (search) query.where('(user.username LIKE :search OR user.email LIKE :search)', { search: `%${search}%` });
+  if (role === 'administrators') {
+    query.andWhere('user.role IN (:...roles)', { roles: [UserRole.ADMIN, UserRole.SUPERADMIN] });
+  }
+  const total = await query.clone().getCount();
+  const users = await query.skip((page - 1) * adminUserPageSize).take(adminUserPageSize).getMany();
+  return res.json({
+    items: users.map(({ password, ...user }) => user),
+    total,
+    page,
+    pageSize: adminUserPageSize,
+    totalPages: Math.ceil(total / adminUserPageSize)
+  });
+});
+
+router.get('/users/:id', async (req, res) => {
+  const user = await AppDataSource.getRepository(User).findOne({
+    where: { id: String(req.params.id) },
+    select: {
+      id: true,
+      username: true,
+      email: true,
+      role: true,
+      languagePreference: true,
+      emailVerified: true,
+      accessBlocked: true,
+      createdAt: true,
+      updatedAt: true
+    }
+  });
+  if (!user) return res.status(404).json({ error: 'User not found' });
+
+  const [applications, payments, assessments] = await Promise.all([
+    AppDataSource.getRepository(WorkVisaApplication).createQueryBuilder('application')
+      .select([
+        'application.id', 'application.applicationNumber', 'application.status', 'application.type',
+        'application.destination', 'application.program', 'application.assignedLawyer',
+        'application.formData', 'application.createdAt', 'application.updatedAt'
+      ])
+      .where('BINARY application.userId = BINARY :userId', { userId: user.id })
+      .orderBy('application.createdAt', 'DESC')
+      .getMany(),
+    AppDataSource.getRepository(Payment).createQueryBuilder('payment')
+      .select([
+        'payment.id', 'payment.applicationId', 'payment.provider', 'payment.status', 'payment.amount',
+        'payment.refundedAmount', 'payment.currency', 'payment.providerReference',
+        'payment.createdAt', 'payment.paidAt'
+      ])
+      .where('BINARY payment.userId = BINARY :userId', { userId: user.id })
+      .orderBy('payment.createdAt', 'DESC')
+      .getMany(),
+    AppDataSource.getRepository(ProfileAssessment).find({
+      where: { userId: user.id },
+      order: { updatedAt: 'DESC' }
+    })
+  ]);
+  return res.json({ ...user, applications, payments, assessments });
+});
+
+router.patch('/users/:id/role', superAdminMiddleware, async (req: AuthRequest, res) => {
+  const role = req.body?.role;
+  if (role !== UserRole.USER && role !== UserRole.ADMIN) {
+    return res.status(400).json({ error: 'Role must be user or admin' });
+  }
+  const result = await AppDataSource.transaction(async manager => {
+    const repository = manager.getRepository(User);
+    const user = await repository.findOne({
+      where: { id: String(req.params.id) },
+      lock: { mode: 'pessimistic_write' }
+    });
+    if (!user) return { kind: 'not-found' as const };
+    if (user.role === UserRole.SUPERADMIN) return { kind: 'protected' as const };
+    if (user.accessBlocked && role === UserRole.ADMIN) return { kind: 'blocked' as const };
+    const previousRole = user.role;
+    if (previousRole === role) return { kind: 'unchanged' as const, user };
+    user.role = role;
+    user.tokenVersion += 1;
+    await repository.save(user);
+    await recordAudit(manager, {
+      actorId: req.auth!.sub,
+      action: 'user_role_changed',
+      entityType: 'user',
+      entityId: user.id,
+      details: { previousRole, newRole: role }
+    });
+    return { kind: 'updated' as const, user };
+  });
+  if (result.kind === 'not-found') return res.status(404).json({ error: 'User not found' });
+  if (result.kind === 'protected') return res.status(409).json({ error: 'Super administrator roles cannot be changed here' });
+  if (result.kind === 'blocked') return res.status(409).json({ error: 'Unblock the account before granting administrator access' });
+  const { password, ...user } = result.user;
+  return res.json(user);
+});
+
+router.patch('/users/:id/access', superAdminMiddleware, async (req: AuthRequest, res) => {
+  if (typeof req.body?.blocked !== 'boolean') {
+    return res.status(400).json({ error: 'Blocked must be a boolean' });
+  }
+  const result = await AppDataSource.transaction(async manager => {
+    const repository = manager.getRepository(User);
+    const user = await repository.findOne({
+      where: { id: String(req.params.id) },
+      lock: { mode: 'pessimistic_write' }
+    });
+    if (!user) return { kind: 'not-found' as const };
+    if (user.role !== UserRole.USER) return { kind: 'protected' as const };
+    if (user.accessBlocked === req.body.blocked) return { kind: 'unchanged' as const, user };
+    user.accessBlocked = req.body.blocked;
+    user.tokenVersion += 1;
+    await repository.save(user);
+    await recordAudit(manager, {
+      actorId: req.auth!.sub,
+      action: user.accessBlocked ? 'user_access_blocked' : 'user_access_unblocked',
+      entityType: 'user',
+      entityId: user.id,
+      details: { accessBlocked: user.accessBlocked }
+    });
+    return { kind: 'updated' as const, user };
+  });
+  if (result.kind === 'not-found') return res.status(404).json({ error: 'User not found' });
+  if (result.kind === 'protected') return res.status(409).json({ error: 'Administrator accounts cannot be blocked here' });
+  const { password, ...user } = result.user;
+  return res.json(user);
+});
+
+router.get('/audit', async (req, res) => {
+  const page = req.query.page === undefined ? 1 : Number(req.query.page);
+  const readFilter = (value: unknown): string | null =>
+    value === undefined ? '' : typeof value === 'string' ? value.trim() : null;
+  const applicationId = readFilter(req.query.applicationId);
+  const action = readFilter(req.query.action);
+  const actorUsername = readFilter(req.query.actorUsername);
+  const dateFrom = readFilter(req.query.dateFrom);
+  const dateTo = readFilter(req.query.dateTo);
+  const isValidDate = (value: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+  };
+  if (
+    !Number.isSafeInteger(page) || page < 1 ||
+    applicationId === null || applicationId.length > 36 ||
+    action === null || (action !== '' && !auditActions.has(action)) ||
+    actorUsername === null || actorUsername.length > 100 ||
+    dateFrom === null || (dateFrom !== '' && !isValidDate(dateFrom)) ||
+    dateTo === null || (dateTo !== '' && !isValidDate(dateTo)) ||
+    (dateFrom !== '' && dateTo !== '' && dateFrom > dateTo)
+  ) {
+    return res.status(400).json({ error: 'Invalid audit query' });
+  }
+  const query = AppDataSource.getRepository(ApplicationAuditEvent).createQueryBuilder('event')
+    .leftJoin(User, 'actor', 'BINARY actor.id = BINARY event.actorId')
+    .select([
+      'event.id AS id', 'event.applicationId AS applicationId', 'event.actorId AS actorId',
+      'event.action AS action', 'event.entityType AS entityType', 'event.entityId AS entityId',
+      'event.details AS details', 'event.visibleToApplicant AS visibleToApplicant',
+      'event.createdAt AS createdAt', 'actor.username AS actorUsername'
+    ])
+    .where('1 = 1')
+    .orderBy('event.createdAt', 'DESC')
+    .addOrderBy('event.id', 'DESC');
+  if (applicationId) query.andWhere('event.applicationId = :applicationId', { applicationId });
+  if (action) query.andWhere('event.action = :action', { action });
+  if (actorUsername) {
+    query.andWhere('actor.username LIKE :actorUsername', { actorUsername: `%${actorUsername}%` });
+  }
+  if (dateFrom) query.andWhere('event.createdAt >= :dateFrom', { dateFrom: `${dateFrom} 00:00:00` });
+  if (dateTo) query.andWhere('event.createdAt < DATE_ADD(:dateTo, INTERVAL 1 DAY)', { dateTo });
+  const total = await query.clone().getCount();
+  const items = await query.offset((page - 1) * adminAuditPageSize).limit(adminAuditPageSize).getRawMany();
+  return res.json({
+    items,
+    page,
+    pageSize: adminAuditPageSize,
+    total,
+    totalPages: Math.ceil(total / adminAuditPageSize)
+  });
 });
 
 router.get('/applications', async (_req, res) => {
@@ -31,7 +246,7 @@ router.get('/applications', async (_req, res) => {
   const search = typeof _req.query.search === 'string' ? _req.query.search.trim() : '';
   const query = AppDataSource.getRepository(WorkVisaApplication)
     .createQueryBuilder('application')
-    .leftJoin(User, 'user', 'user.id = application.userId')
+    .leftJoin(User, 'user', 'BINARY user.id = BINARY application.userId')
     .where('application.userId IS NOT NULL')
     .select('application')
     .addSelect('user.username', 'username')
@@ -59,7 +274,7 @@ router.get('/applications', async (_req, res) => {
   return res.json({ items, total, page, pageSize: adminApplicationPageSize, totalPages });
 });
 
-router.patch('/applications/:id/status', async (req, res) => {
+router.patch('/applications/:id/status', async (req: AuthRequest, res) => {
   const allowedStatuses = [ApplicationStatus.IN_REVIEW, ApplicationStatus.APPROVED, ApplicationStatus.REJECTED];
   if (!allowedStatuses.includes(req.body.status)) {
     return res.status(400).json({ error: 'Invalid administrative status' });
@@ -86,8 +301,21 @@ router.patch('/applications/:id/status', async (req, res) => {
       );
       if (duplicate) return { kind: 'duplicate' as const, duplicate };
     }
+    const previousStatus = application.status;
     application.status = req.body.status;
-    return { kind: 'updated' as const, application: await repository.save(application) };
+    const saved = await repository.save(application);
+    if (previousStatus !== saved.status) {
+      await recordAudit(manager, {
+        applicationId: saved.id,
+        actorId: req.auth!.sub,
+        action: 'application_status_changed',
+        entityType: 'application',
+        entityId: saved.id,
+        details: { previousStatus, newStatus: saved.status },
+        visibleToApplicant: true
+      });
+    }
+    return { kind: 'updated' as const, application: saved };
   });
   if (result.kind === 'not-found') return res.status(404).json({ error: 'Application not found' });
   if (result.kind === 'awaiting-payment') {
@@ -103,15 +331,70 @@ router.patch('/applications/:id/status', async (req, res) => {
   return res.json(result.application);
 });
 
-router.patch('/applications/:id/assignee', async (req, res) => {
+router.patch('/applications/:id/assignee', async (req: AuthRequest, res) => {
   const assignedLawyer = typeof req.body.assignedLawyer === 'string' ? req.body.assignedLawyer.trim() : '';
   if (assignedLawyer.length > 255) return res.status(400).json({ error: 'Assignee name is too long' });
-  const repository = AppDataSource.getRepository(WorkVisaApplication);
-  const application = await repository.findOne({ where: { id: String(req.params.id) } });
-  if (!application?.userId) return res.status(404).json({ error: 'Application not found' });
-  application.assignedLawyer = assignedLawyer || null;
-  await repository.save(application);
+  const application = await AppDataSource.transaction(async manager => {
+    const repository = manager.getRepository(WorkVisaApplication);
+    const target = await repository.findOne({ where: { id: String(req.params.id) } });
+    if (!target?.userId) return null;
+    const previousAssignee = target.assignedLawyer;
+    target.assignedLawyer = assignedLawyer || null;
+    const saved = await repository.save(target);
+    if (previousAssignee !== saved.assignedLawyer) {
+      await recordAudit(manager, {
+        applicationId: saved.id,
+        actorId: req.auth!.sub,
+        action: 'application_assignee_changed',
+        entityType: 'application',
+        entityId: saved.id,
+        details: { previousAssignee, newAssignee: saved.assignedLawyer }
+      });
+    }
+    return saved;
+  });
+  if (!application) return res.status(404).json({ error: 'Application not found' });
   return res.json(application);
+});
+
+router.get('/applications/:id/internal-notes', async (_req, res) => {
+  const applicationId = String(_req.params.id);
+  if (!await AppDataSource.getRepository(WorkVisaApplication).exist({ where: { id: applicationId } })) {
+    return res.status(404).json({ error: 'Application not found' });
+  }
+  const notes = await AppDataSource.getRepository(ApplicationNote).find({
+    where: { applicationId },
+    order: { createdAt: 'ASC' }
+  });
+  return res.json(notes);
+});
+
+router.post('/applications/:id/internal-notes', async (req: AuthRequest, res) => {
+  const applicationId = String(req.params.id);
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+  if (!note || note.length > 5000) {
+    return res.status(400).json({ error: 'Internal note must contain 1 to 5000 characters' });
+  }
+  const saved = await AppDataSource.transaction(async manager => {
+    const applicationExists = await manager.getRepository(WorkVisaApplication).exist({ where: { id: applicationId } });
+    if (!applicationExists) return null;
+    const repository = manager.getRepository(ApplicationNote);
+    const internalNote = await repository.save(repository.create({
+      applicationId,
+      authorId: req.auth!.sub,
+      note
+    }));
+    await recordAudit(manager, {
+      applicationId,
+      actorId: req.auth!.sub,
+      action: 'internal_note_added',
+      entityType: 'internal_note',
+      entityId: internalNote.id
+    });
+    return internalNote;
+  });
+  if (!saved) return res.status(404).json({ error: 'Application not found' });
+  return res.status(201).json(saved);
 });
 
 router.get('/settings', async (_req, res) => {
@@ -156,11 +439,25 @@ router.patch('/settings/site', async (req: AuthRequest, res) => {
       lock: { mode: 'pessimistic_write' }
     });
     if (!settings) return null;
+    const changedFields = [
+      settings.projectName !== projectName.trim() ? 'projectName' : null,
+      settings.address !== address.trim() ? 'address' : null,
+      settings.phone !== phone.trim() ? 'phone' : null
+    ].filter((field): field is string => !!field);
     settings.projectName = projectName.trim();
     settings.address = address.trim();
     settings.phone = phone.trim();
     settings.updatedBy = req.auth!.sub;
     const saved = await repository.save(settings);
+    if (changedFields.length) {
+      await recordAudit(manager, {
+        actorId: req.auth!.sub,
+        action: 'site_settings_updated',
+        entityType: 'global_settings',
+        entityId: 'global',
+        details: { changedFields }
+      });
+    }
     return {
       projectName: saved.projectName,
       address: saved.address,
@@ -196,6 +493,13 @@ router.patch('/settings/payment', async (req: AuthRequest, res) => {
         newPriceCents: amountCents
       });
       changeId = change.id;
+      await recordAudit(manager, {
+        actorId: req.auth!.sub,
+        action: 'application_price_changed',
+        entityType: 'global_settings',
+        entityId: 'global',
+        details: { previousPriceCents, newPriceCents: amountCents }
+      });
     }
     return { kind: 'updated' as const, settings, changeId };
   });
@@ -210,7 +514,26 @@ router.patch('/settings/payment', async (req: AuthRequest, res) => {
 
 router.get('/dashboard', async (_req, res) => {
   const repository = AppDataSource.getRepository(WorkVisaApplication);
-  const [total, draft, pending, processed, inReview, approved, rejected, cancelled] = await Promise.all([
+  const distribution = (expression: string) => repository.createQueryBuilder('application')
+    .select(expression, 'label')
+    .addSelect('COUNT(application.id)', 'value')
+    .where('application.userId IS NOT NULL')
+    .andWhere(`${expression} IS NOT NULL`)
+    .groupBy('label')
+    .orderBy('value', 'DESC')
+    .addOrderBy('label', 'ASC')
+    .limit(6)
+    .getRawMany<{ label: string; value: string | number }>()
+    .then(rows => rows.map(row => ({ label: row.label, value: Number(row.value) })));
+  const monthStart = new Date();
+  monthStart.setDate(1);
+  monthStart.setHours(0, 0, 0, 0);
+  monthStart.setMonth(monthStart.getMonth() - 5);
+  const [
+    total, draft, pending, processed, inReview, approved, rejected, cancelled,
+    applicationsByDestination, applicationsByProgram, applicantsByProfession,
+    applicantsByNationality, applicantsByEducation, monthlyRows
+  ] = await Promise.all([
     repository.createQueryBuilder('application').where('application.userId IS NOT NULL').getCount(),
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.DRAFT } }),
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.PENDING_PAYMENT } }),
@@ -223,12 +546,40 @@ router.get('/dashboard', async (_req, res) => {
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.IN_REVIEW } }),
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.APPROVED } }),
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.REJECTED } }),
-    repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.CANCELLED } })
+    repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.CANCELLED } }),
+    distribution("NULLIF(TRIM(application.destination), '')"),
+    distribution("NULLIF(TRIM(application.program), '')"),
+    distribution("NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.sector'))), '')"),
+    distribution("NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.nationality'))), '')"),
+    distribution("NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.education'))), '')"),
+    repository.createQueryBuilder('application')
+      .select("DATE_FORMAT(application.createdAt, '%Y-%m')", 'month')
+      .addSelect('COUNT(application.id)', 'value')
+      .where('application.userId IS NOT NULL')
+      .andWhere('application.createdAt >= :monthStart', { monthStart })
+      .groupBy('month')
+      .orderBy('month', 'ASC')
+      .getRawMany<{ month: string; value: string | number }>()
   ]);
-  return res.json({ total, draft, pending, processed, inReview, approved, rejected, cancelled });
+  const monthlyCounts = new Map(monthlyRows.map(row => [row.month, Number(row.value)]));
+  const applicationsByMonth = Array.from({ length: 6 }, (_, index) => {
+    const date = new Date(monthStart.getFullYear(), monthStart.getMonth() + index, 1);
+    const label = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+    return { label, value: monthlyCounts.get(label) || 0 };
+  });
+  return res.json({
+    total, draft, pending, processed, inReview, approved, rejected, cancelled,
+    applicationsByDestination, applicationsByProgram, applicantsByProfession,
+    applicantsByNationality, applicantsByEducation, applicationsByMonth
+  });
 });
 
 router.get('/accounting', async (_req, res) => {
+  const rawPage = _req.query.page;
+  const page = rawPage === undefined ? 1 : typeof rawPage === 'string' ? Number(rawPage) : Number.NaN;
+  if (!Number.isSafeInteger(page) || page < 1) {
+    return res.status(400).json({ error: 'Page must be a positive integer' });
+  }
   const payments = AppDataSource.getRepository(Payment);
   const totals = await payments.createQueryBuilder('payment')
     .select('payment.provider', 'provider')
@@ -268,6 +619,7 @@ router.get('/accounting', async (_req, res) => {
       failedCount: Number(total?.failedCount || 0)
     };
   });
+  const total = await payments.count();
   const recentPayments = await payments.createQueryBuilder('payment')
     .leftJoin(WorkVisaApplication, 'application', 'BINARY application.id = BINARY payment.applicationId')
     .leftJoin(User, 'user', 'BINARY user.id = BINARY payment.userId')
@@ -281,12 +633,22 @@ router.get('/accounting', async (_req, res) => {
     .addSelect('payment.createdAt', 'createdAt')
     .addSelect('payment.paidAt', 'paidAt')
     .addSelect('application.applicationNumber', 'applicationNumber')
+    .addSelect('payment.userId', 'userId')
     .addSelect('user.username', 'username')
     .addSelect('user.email', 'email')
     .orderBy('payment.createdAt', 'DESC')
-    .limit(50)
+    .addOrderBy('payment.id', 'DESC')
+    .offset((page - 1) * adminAccountingPageSize)
+    .limit(adminAccountingPageSize)
     .getRawMany();
-  return res.json({ providerTotals, recentPayments });
+  return res.json({
+    providerTotals,
+    recentPayments,
+    total,
+    page,
+    pageSize: adminAccountingPageSize,
+    totalPages: Math.ceil(total / adminAccountingPageSize)
+  });
 });
 
 export default router;
