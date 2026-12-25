@@ -1,0 +1,717 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { createApp } from '../app.js';
+import { AppDataSource } from '../config/database.js';
+import { ENV } from '../config/env.js';
+import { ApplicationAppointment } from '../models/application-appointment.entity.js';
+import { ApplicationDocument } from '../models/application-document.entity.js';
+import { ApplicationMessage } from '../models/application-message.entity.js';
+import { EmailOtp } from '../models/otp.entity.js';
+import { ApplicationStatus, WorkVisaApplication } from '../models/application.entity.js';
+import { Payment, PaymentStatus } from '../models/payment.entity.js';
+import { GlobalSettings } from '../models/global-settings.entity.js';
+import { GlobalSettingsChange } from '../models/global-settings-change.entity.js';
+import { PaymentWebhookEvent } from '../models/payment-webhook-event.entity.js';
+import { User } from '../models/user.entity.js';
+import Stripe from 'stripe';
+import { seedAdmin, seedGlobalSettings } from '../scripts/seed.js';
+import { seedDemoApplications } from '../seeds/demo-applications.seed.js';
+import { expirePendingPaymentApplication } from '../services/application-expiration.service.js';
+
+const testId = Math.random().toString(36).slice(2, 10);
+const email = `test-${testId}@example.test`;
+const username = `t${testId}`;
+let server: ReturnType<ReturnType<typeof createApp>['listen']>;
+let api: string;
+let userId: string;
+let applicationId: string;
+const additionalApplicationIds: string[] = [];
+const guestApplicationIds: string[] = [];
+let token: string;
+let adminToken: string;
+let originalGlobalPriceCents: number | undefined;
+const globalSettingsChangeIds: string[] = [];
+const webhookEventIds: string[] = [];
+
+async function request(path: string, init: RequestInit = {}) {
+  const response = await fetch(`${api}${path}`, init);
+  const text = await response.text();
+  let body: any;
+  try { body = JSON.parse(text); } catch { body = text; }
+  return { response, body };
+}
+
+async function exerciseSignedStripeWebhook(amount: number): Promise<string> {
+  const payments = AppDataSource.getRepository(Payment);
+  const payment = await payments.save(payments.create({
+    applicationId,
+    userId,
+    provider: 'stripe',
+    status: PaymentStatus.PENDING,
+    stripeSessionId: `cs_test_${testId}`,
+    stripePaymentIntentId: null,
+    providerReference: `cs_test_${testId}`,
+    amount,
+    refundedAmount: 0,
+    currency: 'usd',
+    paidAt: null
+  }));
+  const eventId = `evt_test_${testId}`;
+  const webhookSecret = 'whsec_integration_test_secret';
+  const previousMode = ENV.paymentMode;
+  const previousSecretKey = ENV.stripeSecretKey;
+  const previousWebhookSecret = ENV.stripeWebhookSecret;
+  ENV.paymentMode = 'stripe';
+  ENV.stripeSecretKey = 'sk_test_webhook_signature_verification';
+  ENV.stripeWebhookSecret = webhookSecret;
+
+  try {
+    const sessionObject = {
+      id: payment.stripeSessionId,
+      object: 'checkout.session',
+      amount_total: amount,
+      currency: 'usd',
+      metadata: { paymentId: payment.id, applicationId, userId },
+      payment_status: 'paid',
+      payment_intent: `pi_test_${testId}`
+    };
+    const stripe = new Stripe(ENV.stripeSecretKey);
+    const sendEvent = async (id: string, type: string, object: Record<string, unknown>, signatureOverride?: string) => {
+      const payload = JSON.stringify({
+        id,
+        object: 'event',
+        api_version: '2025-05-28.basil',
+        created: Math.floor(Date.now() / 1000),
+        data: { object },
+        livemode: false,
+        pending_webhooks: 1,
+        request: { id: null, idempotency_key: null },
+        type
+      });
+      const signature = signatureOverride || stripe.webhooks.generateTestHeaderString({ payload, secret: webhookSecret });
+      return request('/payments/webhook', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'stripe-signature': signature },
+        body: payload
+      });
+    };
+    const invalidSignature = await sendEvent(eventId, 'checkout.session.completed', sessionObject, 'invalid');
+    assert.equal(invalidSignature.response.status, 400);
+    const firstDelivery = await sendEvent(eventId, 'checkout.session.completed', sessionObject);
+    assert.equal(firstDelivery.response.status, 200);
+    assert.equal(firstDelivery.body.duplicate, false);
+    const retry = await sendEvent(eventId, 'checkout.session.completed', sessionObject);
+    assert.equal(retry.response.status, 200);
+    assert.equal(retry.body.duplicate, true);
+    const storedPayment = await payments.findOneByOrFail({ id: payment.id });
+    assert.equal(storedPayment.status, 'paid');
+    assert.ok(storedPayment.paidAt);
+    webhookEventIds.push(eventId);
+    for (const [refundId, refundAmount] of [
+      [`evt_refund_partial_${testId}`, Math.floor(amount / 2)],
+      [`evt_refund_full_${testId}`, amount]
+    ] as const) {
+      const refund = await sendEvent(refundId, 'charge.refunded', {
+        id: `ch_test_${testId}`,
+        object: 'charge',
+        amount,
+        amount_refunded: refundAmount,
+        currency: 'usd',
+        payment_intent: `pi_test_${testId}`
+      });
+      assert.equal(refund.response.status, 200);
+      webhookEventIds.push(refundId);
+    }
+    const refundedPayment = await payments.findOneByOrFail({ id: payment.id });
+    assert.equal(refundedPayment.status, 'refunded');
+    assert.equal(refundedPayment.refundedAmount, amount);
+    return payment.id;
+  } finally {
+    ENV.paymentMode = previousMode;
+    ENV.stripeSecretKey = previousSecretKey;
+    ENV.stripeWebhookSecret = previousWebhookSecret;
+  }
+}
+
+function json(tokenValue: string | undefined, body: unknown, method = 'POST'): RequestInit {
+  return {
+    method,
+    headers: { 'content-type': 'application/json', ...(tokenValue ? { authorization: `Bearer ${tokenValue}` } : {}) },
+    body: JSON.stringify(body)
+  };
+}
+
+before(async () => {
+  if (!AppDataSource.isInitialized) await AppDataSource.initialize();
+  await seedAdmin();
+  await seedGlobalSettings();
+  await seedDemoApplications();
+  const app = createApp();
+  server = app.listen(0);
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  api = `http://127.0.0.1:${address.port}/api`;
+});
+
+after(async () => {
+  if (server) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  if (AppDataSource.isInitialized) {
+    if (originalGlobalPriceCents !== undefined) {
+      await AppDataSource.getRepository(GlobalSettings).update(
+        { id: 'global' },
+        { applicationPriceCents: originalGlobalPriceCents, updatedBy: null }
+      );
+    }
+    if (globalSettingsChangeIds.length) {
+      await AppDataSource.getRepository(GlobalSettingsChange).delete(globalSettingsChangeIds);
+    }
+    if (webhookEventIds.length) {
+      await AppDataSource.getRepository(PaymentWebhookEvent).delete(webhookEventIds);
+    }
+  }
+  for (const id of guestApplicationIds) {
+    const documents = await AppDataSource.getRepository(ApplicationDocument).find({ where: { applicationId: id } });
+    for (const document of documents) {
+      await unlink(join(process.cwd(), 'uploads', document.storedName)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
+    await AppDataSource.getRepository(ApplicationDocument).delete({ applicationId: id });
+    await AppDataSource.getRepository(WorkVisaApplication).delete({ id });
+  }
+  if (userId && AppDataSource.isInitialized) {
+    const documents = await AppDataSource.getRepository(ApplicationDocument).find({ where: { userId } });
+    for (const document of documents) {
+      await unlink(join(process.cwd(), 'uploads', document.storedName)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
+    await AppDataSource.getRepository(ApplicationDocument).delete({ userId });
+    await AppDataSource.getRepository(ApplicationMessage).delete({ senderId: userId });
+    if (applicationId) {
+      await AppDataSource.getRepository(ApplicationAppointment).delete({ applicationId });
+      await AppDataSource.getRepository(Payment).delete({ applicationId });
+      await AppDataSource.getRepository(WorkVisaApplication).delete({ id: applicationId });
+    }
+    for (const id of additionalApplicationIds) {
+      await AppDataSource.getRepository(ApplicationAppointment).delete({ applicationId: id });
+      await AppDataSource.getRepository(Payment).delete({ applicationId: id });
+      await AppDataSource.getRepository(WorkVisaApplication).delete({ id });
+    }
+    await AppDataSource.getRepository(User).delete({ id: userId });
+  }
+  if (AppDataSource.isInitialized) await AppDataSource.destroy();
+});
+
+test('auth, case workflow, documents, payment lifecycle and administration', async () => {
+  const invalidRegistration = await request('/auth/register', json(undefined, {
+    email, username, password: 'short', languagePreference: 'es'
+  }));
+  assert.equal(invalidRegistration.response.status, 400);
+
+  const registration = await request('/auth/register', json(undefined, {
+    email, username, password: 'SafeTestPass123', languagePreference: 'es'
+  }));
+  assert.equal(registration.response.status, 201);
+  assert.equal(registration.body.otpRequired, ENV.otpEnabled);
+  assert.equal(typeof registration.body.token === 'string', !ENV.otpEnabled);
+  assert.equal(registration.body.user.languagePreference, 'es');
+  userId = registration.body.user.id;
+
+  const duplicate = await request('/auth/register', json(undefined, {
+    email, username, password: 'SafeTestPass123'
+  }));
+  assert.equal(duplicate.response.status, 400);
+
+  const duplicateEmail = await request('/auth/register', json(undefined, {
+    email, username: `${username}_other`, password: 'SafeTestPass123', languagePreference: 'es'
+  }));
+  assert.equal(duplicateEmail.response.status, 400);
+  assert.equal(duplicateEmail.body.code, 'EMAIL_ALREADY_EXISTS');
+  assert.equal(duplicateEmail.body.error, 'Este correo electrónico ya está registrado.');
+
+  const duplicateUsername = await request('/auth/register', json(undefined, {
+    email: `other-${testId}@example.test`, username, password: 'SafeTestPass123'
+  }));
+  assert.equal(duplicateUsername.response.status, 400);
+  assert.equal(duplicateUsername.body.code, 'USERNAME_ALREADY_EXISTS');
+
+  const login = await request('/auth/login', json(undefined, { login: email, password: 'SafeTestPass123' }));
+  assert.equal(login.response.status, 200);
+  token = login.body.token;
+  const failedLogin = await request('/auth/login', json(undefined, { login: email, password: 'wrong-password' }));
+  assert.equal(failedLogin.response.status, 401);
+
+  const adminLogin = await request('/auth/login', json(undefined, { login: 'admin', password: 'admin' }));
+  assert.equal(adminLogin.response.status, 200);
+  adminToken = adminLogin.body.token;
+  assert.equal(adminLogin.body.user.role, 'superadmin');
+  const deniedAdmin = await request('/admin/dashboard', { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(deniedAdmin.response.status, 403);
+  const deniedAdminApplications = await request('/applications', { headers: { authorization: `Bearer ${adminToken}` } });
+  assert.equal(deniedAdminApplications.response.status, 403);
+  const deniedAdminPayments = await request('/payments/applications/unknown/status', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(deniedAdminPayments.response.status, 403);
+  const initialSettings = await request('/admin/settings', { headers: { authorization: `Bearer ${adminToken}` } });
+  assert.equal(initialSettings.response.status, 200);
+  assert.equal(initialSettings.body.currency, 'usd');
+  assert.ok(Number.isSafeInteger(initialSettings.body.applicationPriceCents));
+  originalGlobalPriceCents = initialSettings.body.applicationPriceCents;
+  const publicPaymentPrice = await request('/payments/price');
+  assert.equal(publicPaymentPrice.response.status, 200);
+  assert.deepEqual(publicPaymentPrice.body, {
+    applicationPriceCents: originalGlobalPriceCents,
+    currency: 'usd'
+  });
+  await seedGlobalSettings();
+  assert.equal(
+    (await AppDataSource.getRepository(GlobalSettings).findOneByOrFail({ id: 'global' })).applicationPriceCents,
+    originalGlobalPriceCents
+  );
+  const invalidPrice = await request('/admin/settings/payment', json(adminToken, { applicationPriceCents: 0 }, 'PATCH'));
+  assert.equal(invalidPrice.response.status, 400);
+  const applicantSettings = await request('/admin/settings/payment', json(token, { applicationPriceCents: 725 }, 'PATCH'));
+  assert.equal(applicantSettings.response.status, 403);
+
+  const language = await request('/auth/preferences/language', {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ language: 'en' })
+  });
+  assert.equal(language.response.status, 200);
+  assert.equal(language.body.languagePreference, 'en');
+  const invalidLanguage = await request('/auth/preferences/language', {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ language: 'fr' })
+  });
+  assert.equal(invalidLanguage.response.status, 400);
+
+  const otp = await request('/auth/otp/verify', json(undefined, { email, code: '000000' }));
+  if (!ENV.otpEnabled) assert.deepEqual(otp.body, { enabled: false, verified: true, message: 'OTP verification is disabled' });
+  const sendOtp = await request('/auth/otp/send', json(undefined, { email }));
+  if (!ENV.otpEnabled) assert.deepEqual(sendOtp.body, { enabled: false, message: 'OTP verification is disabled' });
+
+  const created = await request('/applications', json(token, {
+    destination: 'Estados Unidos',
+    program: 'EB-2 NIW',
+    formData: { firstName: 'Test', lastName: 'Applicant' }
+  }));
+  assert.equal(created.response.status, 201);
+  applicationId = created.body.id;
+  assert.match(created.body.applicationNumber, /^VA-\d{4}-\d{6}$/);
+  const invalidProgramUpdate = await request(`/applications/${applicationId}`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ program: 'Chancenkarte' })
+  });
+  assert.equal(invalidProgramUpdate.response.status, 400);
+  const duplicateCountry = await request('/applications', json(token, {
+    destination: 'USA',
+    program: 'EB-2 NIW'
+  }));
+  assert.equal(duplicateCountry.response.status, 409);
+  const invalidRegion = await request('/applications', json(token, {
+    destination: 'Unión Europea',
+    program: 'EU Blue Card'
+  }));
+  assert.equal(invalidRegion.response.status, 400);
+  const invalidProgram = await request('/applications', json(token, {
+    destination: 'Alemania',
+    program: 'H-1B'
+  }));
+  assert.equal(invalidProgram.response.status, 400);
+  const invalidProgramType = await request('/applications', json(token, {
+    destination: 'Alemania',
+    program: 123
+  }));
+  assert.equal(invalidProgramType.response.status, 400);
+  const european = await request('/applications', json(token, {
+    destination: 'Alemania',
+    program: 'EU Blue Card'
+  }));
+  assert.equal(european.response.status, 201);
+  additionalApplicationIds.push(european.body.id);
+  const owned = await request(`/applications/${applicationId}`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(owned.response.status, 200);
+  const updated = await request(`/applications/${applicationId}`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ formData: {
+      firstName: 'Test', lastName: 'Applicant', birthDate: '1990-01-01',
+      nationality: 'Mexico', email, phone: '+1 555 010 0000', address: '100 Main Street',
+      passport: 'P123456', passportCountry: 'Mexico', passportIssued: '2020-01-01',
+      passportExpires: '2030-01-01', familyTravel: 'alone', education: 'Universidad',
+      degree: 'Engineering', experience: 5, sector: 'technology',
+      declaration: true, contract: 'no'
+    } })
+  });
+  assert.equal(updated.response.status, 200);
+
+  const prematureSubmit = await request(`/applications/${applicationId}/submit`, json(token, {}));
+  assert.equal(prematureSubmit.response.status, 400);
+  for (const documentType of ['passport', 'education']) {
+    const form = new FormData();
+    form.append('documentType', documentType);
+    form.append('file', new Blob(['%PDF-1.4 integration fixture'], { type: 'application/pdf' }), `${documentType}.pdf`);
+    const uploaded = await request(`/documents/applications/${applicationId}/documents`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+      body: form
+    });
+    assert.equal(uploaded.response.status, 201);
+    assert.equal(uploaded.body.documentType, documentType);
+  }
+  const documentList = await request(`/documents/applications/${applicationId}/documents`, {
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(documentList.response.status, 200);
+  assert.equal(documentList.body.length, 2);
+  const documentId = documentList.body[0].id;
+  const downloaded = await request(`/documents/${documentId}/download`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(downloaded.response.status, 200);
+
+  const submitted = await request(`/applications/${applicationId}/submit`, json(token, {}));
+  assert.equal(submitted.response.status, 200);
+  assert.equal(submitted.body.status, 'pending_payment');
+  const remainingPaymentDays = (
+    Date.parse(submitted.body.paymentExpiresAt) - Date.now()
+  ) / (24 * 60 * 60 * 1000);
+  assert.ok(remainingPaymentDays <= ENV.paymentExpiryDays && remainingPaymentDays > ENV.paymentExpiryDays - 0.01);
+  const repeatedSubmit = await request(`/applications/${applicationId}/submit`, json(token, {}));
+  assert.equal(repeatedSubmit.response.status, 200);
+  assert.ok(Math.abs(
+    Date.parse(repeatedSubmit.body.paymentExpiresAt) - Date.parse(submitted.body.paymentExpiresAt)
+  ) <= 1000);
+  const publicStatus = await request('/public/applications/status', json(undefined, {
+    applicationNumber: submitted.body.applicationNumber, email
+  }));
+  assert.equal(publicStatus.response.status, 200);
+  assert.equal(publicStatus.body.status, 'pending_payment');
+  const privateStatus = await request('/public/applications/status', json(undefined, {
+    applicationNumber: submitted.body.applicationNumber, email: 'wrong@example.test'
+  }));
+  assert.equal(privateStatus.response.status, 404);
+  const invalidPublicStatus = await request('/public/applications/status', json(undefined, {
+    applicationNumber: 'not-a-number', email
+  }));
+  assert.equal(invalidPublicStatus.response.status, 400);
+  const editSubmitted = await request(`/applications/${applicationId}`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ destination: 'Alemania' })
+  });
+  assert.equal(editSubmitted.response.status, 409);
+
+  const paymentStatus = await request(`/payments/applications/${applicationId}/status`, {
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(paymentStatus.response.status, 200);
+  assert.equal(paymentStatus.body.paymentStatus, 'pending');
+  if (ENV.paymentMode === 'mock') {
+    const testPriceCents = originalGlobalPriceCents === 725 ? 726 : 725;
+    const priceUpdate = await request('/admin/settings/payment', json(adminToken, { applicationPriceCents: testPriceCents }, 'PATCH'));
+    assert.equal(priceUpdate.response.status, 200);
+    assert.equal(priceUpdate.body.applicationPriceCents, testPriceCents);
+    assert.ok(priceUpdate.body.changeId);
+    globalSettingsChangeIds.push(priceUpdate.body.changeId);
+    const updatedPublicPrice = await request('/payments/price');
+    assert.equal(updatedPublicPrice.response.status, 200);
+    assert.equal(updatedPublicPrice.body.applicationPriceCents, testPriceCents);
+    const accountingBeforePayments = await request('/admin/accounting', {
+      headers: { authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(accountingBeforePayments.response.status, 200);
+    const mockNetBefore = accountingBeforePayments.body.providerTotals
+      .find((total: { provider: string }) => total.provider === 'mock').netAmount;
+    const stripeTotalsBefore = accountingBeforePayments.body.providerTotals
+      .find((total: { provider: string }) => total.provider === 'stripe');
+
+    const checkout = await request(`/payments/applications/${applicationId}/checkout`, json(token, {}));
+    assert.equal(checkout.response.status, 200);
+    assert.equal(checkout.body.provider, 'mock');
+    assert.equal(checkout.body.amount, testPriceCents);
+    const firstPaymentId = new URL(checkout.body.url).searchParams.get('payment');
+    assert.ok(firstPaymentId);
+    const simulatedFailure = await request(`/payments/applications/${applicationId}/mock/${firstPaymentId}/fail`, json(token, {}));
+    assert.equal(simulatedFailure.response.status, 200);
+    assert.equal(simulatedFailure.body.paymentStatus, 'failed');
+
+    const retryCheckout = await request(`/payments/applications/${applicationId}/checkout`, json(token, {}));
+    assert.equal(retryCheckout.response.status, 200);
+    const retryPaymentId = new URL(retryCheckout.body.url).searchParams.get('payment');
+    assert.ok(retryPaymentId);
+    assert.notEqual(retryPaymentId, firstPaymentId);
+    const simulatedSuccess = await request(`/payments/applications/${applicationId}/mock/${retryPaymentId}/confirm`, json(token, {}));
+    assert.equal(simulatedSuccess.response.status, 200);
+    assert.equal(simulatedSuccess.body.paymentStatus, 'paid');
+    const duplicateConfirmation = await request(`/payments/applications/${applicationId}/mock/${retryPaymentId}/confirm`, json(token, {}));
+    assert.equal(duplicateConfirmation.response.status, 409);
+    const paidStatus = await request(`/payments/applications/${applicationId}/status`, {
+      headers: { authorization: `Bearer ${token}` }
+    });
+    assert.equal(paidStatus.body.paymentStatus, 'paid');
+    assert.equal(paidStatus.body.applicationStatus, 'pending');
+
+    const accounting = await request('/admin/accounting', { headers: { authorization: `Bearer ${adminToken}` } });
+    assert.equal(accounting.response.status, 200);
+    assert.equal(
+      accounting.body.providerTotals.find((total: { provider: string }) => total.provider === 'mock').netAmount,
+      mockNetBefore + testPriceCents
+    );
+    assert.equal(
+      accounting.body.providerTotals.find((total: { provider: string }) => total.provider === 'stripe').netAmount,
+      stripeTotalsBefore.netAmount
+    );
+    assert.ok(accounting.body.recentPayments.some((payment: { applicationNumber: string }) => payment.applicationNumber === submitted.body.applicationNumber));
+
+    const stripeBeforeWebhook = accounting.body.providerTotals
+      .find((total: { provider: string }) => total.provider === 'stripe');
+    const webhookPaymentId = await exerciseSignedStripeWebhook(testPriceCents);
+    assert.ok(webhookPaymentId);
+    const refundedAccounting = await request('/admin/accounting', { headers: { authorization: `Bearer ${adminToken}` } });
+    const stripeTotals = refundedAccounting.body.providerTotals.find((total: { provider: string }) => total.provider === 'stripe');
+    assert.equal(stripeTotals.grossAmount, stripeBeforeWebhook.grossAmount + testPriceCents);
+    assert.equal(stripeTotals.refundedAmount, stripeBeforeWebhook.refundedAmount + testPriceCents);
+    assert.equal(stripeTotals.netAmount, stripeBeforeWebhook.netAmount);
+  } else if (!ENV.stripeSecretKey) {
+    const checkout = await request(`/payments/applications/${applicationId}/checkout`, json(token, {}));
+    assert.equal(checkout.response.status, 503);
+  }
+  const webhook = await request('/payments/webhook', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(
+    webhook.response.status,
+    ENV.paymentMode === 'mock' ? 404 : ENV.stripeWebhookSecret ? 400 : 503
+  );
+
+  const message = await request(`/applications/${applicationId}/messages`, json(token, { message: 'Please review my case.' }));
+  assert.equal(message.response.status, 201);
+  const messages = await request(`/applications/${applicationId}/messages`, { headers: { authorization: `Bearer ${adminToken}` } });
+  assert.equal(messages.response.status, 200);
+  assert.equal(messages.body[0].message, 'Please review my case.');
+
+  const appointment = await request(`/applications/${applicationId}/appointments`, json(adminToken, {
+    scheduledAt: new Date(Date.now() + 86400000).toISOString(),
+    notes: 'Document review'
+  }));
+  assert.equal(appointment.response.status, 201);
+  const appointments = await request(`/applications/${applicationId}/appointments`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(appointments.response.status, 200);
+  assert.equal(appointments.body.length, 1);
+
+  const adminList = await request('/admin/applications?search=' + encodeURIComponent(username), {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(adminList.response.status, 200);
+  assert.equal(adminList.body.length, 2);
+  assert.ok(adminList.body.every((application: { applicant: { email: string } }) => application.applicant.email === email));
+  assert.equal(adminList.body.find((application: { id: string }) => application.id === applicationId)?.formData.firstName, 'Test');
+
+  const assigned = await request(`/admin/applications/${applicationId}/assignee`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ assignedLawyer: 'Test Counsel' })
+  });
+  assert.equal(assigned.response.status, 200);
+  assert.equal(assigned.body.assignedLawyer, 'Test Counsel');
+  const applicantCannotApprove = await request(`/admin/applications/${applicationId}/status`, json(token, {
+    status: 'approved'
+  }, 'PATCH'));
+  assert.equal(applicantCannotApprove.response.status, 403);
+  for (const statusValue of ['approved', 'rejected']) {
+    const pendingDecision = await request(`/admin/applications/${applicationId}/status`, json(adminToken, {
+      status: statusValue
+    }, 'PATCH'));
+    assert.equal(pendingDecision.response.status, 200);
+    assert.equal(pendingDecision.body.status, statusValue);
+  }
+  const status = await request(`/admin/applications/${applicationId}/status`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'in_review' })
+  });
+  assert.equal(status.response.status, 200);
+  assert.equal(status.body.status, 'in_review');
+  const rejectedStatus = await request(`/admin/applications/${applicationId}/status`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'rejected' })
+  });
+  assert.equal(rejectedStatus.response.status, 200);
+  const retryAfterRejection = await request('/applications', json(token, {
+    destination: 'United States',
+    program: 'EB-2 NIW'
+  }));
+  assert.equal(retryAfterRejection.response.status, 201);
+  additionalApplicationIds.push(retryAfterRejection.body.id);
+  const expiringApplication = await AppDataSource.getRepository(WorkVisaApplication).findOneByOrFail({
+    id: retryAfterRejection.body.id
+  });
+  expiringApplication.status = ApplicationStatus.PENDING_PAYMENT;
+  expiringApplication.paymentExpiresAt = new Date(Date.now() - 1000);
+  await AppDataSource.getRepository(WorkVisaApplication).save(expiringApplication);
+  assert.equal(await expirePendingPaymentApplication(expiringApplication.id), true);
+  const cancelledApplication = await AppDataSource.getRepository(WorkVisaApplication).findOneByOrFail({
+    id: expiringApplication.id
+  });
+  assert.equal(cancelledApplication.status, ApplicationStatus.CANCELLED);
+  const cancelledCannotBeApproved = await request(`/admin/applications/${expiringApplication.id}/status`, json(adminToken, {
+    status: 'approved'
+  }, 'PATCH'));
+  assert.equal(cancelledCannotBeApproved.response.status, 409);
+  const canReapplyAfterExpiry = await request('/applications', json(token, {
+    destination: 'United States',
+    program: 'EB-2 NIW'
+  }));
+  assert.equal(canReapplyAfterExpiry.response.status, 201);
+  additionalApplicationIds.push(canReapplyAfterExpiry.body.id);
+  const invalidStatus = await request(`/admin/applications/${applicationId}/status`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'pending' })
+  });
+  assert.equal(invalidStatus.response.status, 400);
+  const dashboard = await request('/admin/dashboard', { headers: { authorization: `Bearer ${adminToken}` } });
+  assert.equal(dashboard.response.status, 200);
+  assert.ok(dashboard.body.total >= 1);
+  assert.ok(dashboard.body.rejected >= 1);
+  assert.equal(
+    dashboard.body.total,
+    dashboard.body.draft + dashboard.body.pending + dashboard.body.processed +
+      dashboard.body.inReview + dashboard.body.approved + dashboard.body.rejected +
+      dashboard.body.cancelled
+  );
+
+  const me = await request('/applications', { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(me.response.status, 200);
+  assert.ok(me.body.some((application: WorkVisaApplication) => application.id === applicationId));
+});
+
+test('anonymous application drafts can autosave, upload documents and be claimed by an account', async () => {
+  const created = await request('/applications/guest', json(undefined, {
+    destination: 'Francia',
+    program: 'EU Blue Card',
+    formData: { firstName: 'Guest', lastName: 'Applicant' }
+  }));
+  assert.equal(created.response.status, 201);
+  assert.equal(typeof created.body.guestToken, 'string');
+  const guestId = created.body.id as string;
+  const guestToken = created.body.guestToken as string;
+  guestApplicationIds.push(guestId);
+
+  const denied = await request(`/applications/guest/${guestId}`);
+  assert.equal(denied.response.status, 404);
+  const loaded = await request(`/applications/guest/${guestId}`, {
+    headers: { 'x-application-token': guestToken }
+  });
+  assert.equal(loaded.response.status, 200);
+
+  const updated = await request(`/applications/guest/${guestId}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', 'x-application-token': guestToken },
+    body: JSON.stringify({
+      destination: 'Francia',
+      program: 'EU Blue Card',
+      formData: { firstName: 'Guest', lastName: 'Updated' }
+    })
+  });
+  assert.equal(updated.response.status, 200);
+  assert.equal(updated.body.formData.lastName, 'Updated');
+
+  const upload = new FormData();
+  upload.append('documentType', 'passport');
+  upload.append('file', new Blob(['%PDF-1.4 guest fixture'], { type: 'application/pdf' }), 'guest-passport.pdf');
+  const uploaded = await request(`/documents/guest/applications/${guestId}/documents`, {
+    method: 'POST',
+    headers: { 'x-application-token': guestToken },
+    body: upload
+  });
+  assert.equal(uploaded.response.status, 201);
+  assert.equal(uploaded.body.documentType, 'passport');
+
+  const claimed = await request(`/applications/guest/${guestId}/claim`, {
+    ...json(token, {}),
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-application-token': guestToken
+    }
+  });
+  assert.equal(claimed.response.status, 200);
+  assert.equal(claimed.body.userId, userId);
+  additionalApplicationIds.push(guestId);
+  const ownedDocuments = await request(`/documents/applications/${guestId}/documents`, {
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(ownedDocuments.response.status, 200);
+  assert.equal(ownedDocuments.body.length, 1);
+  const claimedGuestAgain = await request(`/applications/guest/${guestId}`, {
+    headers: { 'x-application-token': guestToken }
+  });
+  assert.equal(claimedGuestAgain.response.status, 404);
+});
+
+test('OTP activation requires delivery configuration and withholds sessions until verification', async () => {
+  const otpEmail = `otp-${testId}@example.test`;
+  const otpUsername = `otp_${testId}`;
+  const originalOtpEnabled = ENV.otpEnabled;
+  const originalNodeEnv = ENV.nodeEnv;
+  const originalSmtpHost = process.env.SMTP_HOST;
+  const originalLog = console.log;
+  let code = '';
+  try {
+    delete process.env.SMTP_HOST;
+    ENV.otpEnabled = true;
+    ENV.nodeEnv = 'production';
+    const unavailable = await request('/auth/register', json(undefined, {
+      email: otpEmail, username: otpUsername, password: 'SafeTestPass123', languagePreference: 'es'
+    }));
+    assert.equal(unavailable.response.status, 503);
+    assert.equal(await AppDataSource.getRepository(User).exist({ where: { email: otpEmail } }), false);
+
+    ENV.nodeEnv = 'development';
+    console.log = (...args: unknown[]) => {
+      const output = args.map(String).join(' ');
+      const prefix = `[OTP] ${otpEmail}: `;
+      if (output.startsWith(prefix)) code = output.slice(prefix.length);
+    };
+    const registration = await request('/auth/register', json(undefined, {
+      email: otpEmail, username: otpUsername, password: 'SafeTestPass123', languagePreference: 'es'
+    }));
+    assert.equal(registration.response.status, 201);
+    assert.equal(registration.body.otpRequired, true);
+    assert.equal(registration.body.token, undefined);
+    assert.equal(registration.body.user.emailVerified, false);
+    assert.match(code, /^\d{6}$/);
+
+    const tooSoon = await request('/auth/otp/send', json(undefined, { email: otpEmail, language: 'es' }));
+    assert.equal(tooSoon.response.status, 429);
+    assert.match(tooSoon.body.error, /Espera \d+ segundos/);
+
+    const blockedLogin = await request('/auth/login', json(undefined, {
+      login: otpEmail, password: 'SafeTestPass123'
+    }));
+    assert.equal(blockedLogin.response.status, 401);
+    const verified = await request('/auth/otp/verify', json(undefined, { email: otpEmail, code }));
+    assert.equal(verified.response.status, 200);
+    const login = await request('/auth/login', json(undefined, {
+      login: otpEmail, password: 'SafeTestPass123'
+    }));
+    assert.equal(login.response.status, 200);
+    assert.equal(typeof login.body.token, 'string');
+  } finally {
+    console.log = originalLog;
+    ENV.otpEnabled = originalOtpEnabled;
+    ENV.nodeEnv = originalNodeEnv;
+    if (originalSmtpHost === undefined) delete process.env.SMTP_HOST;
+    else process.env.SMTP_HOST = originalSmtpHost;
+    await AppDataSource.getRepository(EmailOtp).delete({ email: otpEmail });
+    await AppDataSource.getRepository(User).delete({ email: otpEmail });
+  }
+});
