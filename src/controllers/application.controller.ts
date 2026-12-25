@@ -300,7 +300,12 @@ export class ApplicationController {
       'biotechnology', 'finance', 'accounting', 'business', 'marketing', 'human_resources',
       'education', 'research', 'legal', 'architecture', 'construction', 'manufacturing', 'logistics',
       'hospitality', 'agriculture', 'energy', 'media', 'creative', 'sales', 'operations', 'consulting',
-      'transport', 'public_service', 'customer_support', 'other'
+      'transport', 'public_service', 'customer_support', 'mathematics', 'public_health', 'dentistry',
+      'pharmacy', 'veterinary', 'mental_health', 'social_work', 'insurance', 'real_estate',
+      'business_analysis', 'product_management', 'quality_assurance', 'telecommunications', 'chemistry',
+      'physics', 'environmental', 'water_resources', 'urban_planning', 'interior_design', 'fashion',
+      'journalism', 'publishing', 'food_science', 'automotive', 'aerospace', 'maritime', 'childcare',
+      'sports', 'procurement', 'technical_writing', 'translation', 'entrepreneurship', 'other'
     ]);
     if (hasText(form.education) && !educationLevels.has(form.education)) missing.push('education');
     if (hasText(form.sector) && !professionalSectors.has(form.sector)) missing.push('sector');

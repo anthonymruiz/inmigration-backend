@@ -28,6 +28,9 @@ export async function seedGlobalSettings() {
       id: 'global',
       applicationPriceCents: 500,
       currency: 'usd',
+      projectName: 'Inmigration',
+      address: '',
+      phone: '',
       updatedBy: null
     })
     .orIgnore()

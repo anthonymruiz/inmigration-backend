@@ -33,6 +33,7 @@ const guestApplicationIds: string[] = [];
 let token: string;
 let adminToken: string;
 let originalGlobalPriceCents: number | undefined;
+let originalSiteSettings: { projectName: string; address: string; phone: string } | undefined;
 const globalSettingsChangeIds: string[] = [];
 const webhookEventIds: string[] = [];
 
@@ -166,6 +167,12 @@ after(async () => {
         { applicationPriceCents: originalGlobalPriceCents, updatedBy: null }
       );
     }
+    if (originalSiteSettings) {
+      await AppDataSource.getRepository(GlobalSettings).update(
+        { id: 'global' },
+        { ...originalSiteSettings, updatedBy: null }
+      );
+    }
     if (globalSettingsChangeIds.length) {
       await AppDataSource.getRepository(GlobalSettingsChange).delete(globalSettingsChangeIds);
     }
@@ -262,7 +269,18 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   assert.equal(initialSettings.response.status, 200);
   assert.equal(initialSettings.body.currency, 'usd');
   assert.ok(Number.isSafeInteger(initialSettings.body.applicationPriceCents));
+  originalSiteSettings = {
+    projectName: initialSettings.body.projectName,
+    address: initialSettings.body.address,
+    phone: initialSettings.body.phone
+  };
+  assert.equal(typeof initialSettings.body.projectName, 'string');
+  assert.equal(typeof initialSettings.body.address, 'string');
+  assert.equal(typeof initialSettings.body.phone, 'string');
   originalGlobalPriceCents = initialSettings.body.applicationPriceCents;
+  const publicSettings = await request('/public/settings');
+  assert.equal(publicSettings.response.status, 200);
+  assert.deepEqual(publicSettings.body, originalSiteSettings);
   const publicPaymentPrice = await request('/payments/price');
   assert.equal(publicPaymentPrice.response.status, 200);
   assert.deepEqual(publicPaymentPrice.body, {
@@ -274,6 +292,40 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     (await AppDataSource.getRepository(GlobalSettings).findOneByOrFail({ id: 'global' })).applicationPriceCents,
     originalGlobalPriceCents
   );
+  const reseededSettings = await AppDataSource.getRepository(GlobalSettings).findOneByOrFail({ id: 'global' });
+  assert.deepEqual(
+    { projectName: reseededSettings.projectName, address: reseededSettings.address, phone: reseededSettings.phone },
+    originalSiteSettings
+  );
+  const unauthorizedSiteSettings = await request('/admin/settings/site', json(token, {
+    projectName: 'Applicant attempt',
+    address: '',
+    phone: ''
+  }, 'PATCH'));
+  assert.equal(unauthorizedSiteSettings.response.status, 403);
+  const invalidSiteSettings = await request('/admin/settings/site', json(adminToken, {
+    projectName: '',
+    address: '',
+    phone: ''
+  }, 'PATCH'));
+  assert.equal(invalidSiteSettings.response.status, 400);
+  const updatedSiteSettings = await request('/admin/settings/site', json(adminToken, {
+    projectName: 'Updated Work Visa',
+    address: '100 Main Street, Miami',
+    phone: '+1 305 555 0100'
+  }, 'PATCH'));
+  assert.equal(updatedSiteSettings.response.status, 200);
+  assert.deepEqual(
+    { projectName: updatedSiteSettings.body.projectName, address: updatedSiteSettings.body.address, phone: updatedSiteSettings.body.phone },
+    { projectName: 'Updated Work Visa', address: '100 Main Street, Miami', phone: '+1 305 555 0100' }
+  );
+  const updatedPublicSettings = await request('/public/settings');
+  assert.equal(updatedPublicSettings.response.status, 200);
+  assert.deepEqual(updatedPublicSettings.body, {
+    projectName: 'Updated Work Visa',
+    address: '100 Main Street, Miami',
+    phone: '+1 305 555 0100'
+  });
   const invalidPrice = await request('/admin/settings/payment', json(adminToken, { applicationPriceCents: 0 }, 'PATCH'));
   assert.equal(invalidPrice.response.status, 400);
   const applicantSettings = await request('/admin/settings/payment', json(token, { applicationPriceCents: 725 }, 'PATCH'));
@@ -348,7 +400,7 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
       nationality: 'Mexico', email, phone: '+1 555 010 0000', address: '100 Main Street',
       passport: 'P123456', passportCountry: 'Mexico', passportIssued: '2020-01-01',
       passportExpires: '2030-01-01', familyTravel: 'alone', education: 'Universidad',
-      degree: 'Engineering', experience: 5, sector: 'technology',
+      degree: 'Engineering', experience: 5, sector: 'mental_health',
       declaration: true, contract: 'no'
     } })
   });
@@ -509,9 +561,23 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     headers: { authorization: `Bearer ${adminToken}` }
   });
   assert.equal(adminList.response.status, 200);
-  assert.equal(adminList.body.length, 2);
-  assert.ok(adminList.body.every((application: { applicant: { email: string } }) => application.applicant.email === email));
-  assert.equal(adminList.body.find((application: { id: string }) => application.id === applicationId)?.formData.firstName, 'Test');
+  assert.equal(adminList.body.total, 2);
+  assert.equal(adminList.body.page, 1);
+  assert.equal(adminList.body.pageSize, 10);
+  assert.equal(adminList.body.totalPages, 1);
+  assert.equal(adminList.body.items.length, 2);
+  assert.ok(adminList.body.items.every((application: { applicant: { email: string } }) => application.applicant.email === email));
+  assert.equal(adminList.body.items.find((application: { id: string }) => application.id === applicationId)?.formData.firstName, 'Test');
+  const invalidAdminPage = await request('/admin/applications?page=0', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(invalidAdminPage.response.status, 400);
+  const outOfRangeAdminPage = await request('/admin/applications?search=' + encodeURIComponent(username) + '&page=2', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(outOfRangeAdminPage.response.status, 200);
+  assert.equal(outOfRangeAdminPage.body.items.length, 0);
+  assert.equal(outOfRangeAdminPage.body.total, 2);
 
   const assigned = await request(`/admin/applications/${applicationId}/assignee`, {
     method: 'PATCH',

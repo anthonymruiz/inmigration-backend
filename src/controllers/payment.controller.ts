@@ -166,7 +166,7 @@ export class PaymentController {
       const { application, payment } = paymentResult;
 
       if (provider === 'mock') {
-        const url = `${ENV.frontendUrl}/pago/simulado?application=${encodeURIComponent(application.id)}&payment=${encodeURIComponent(payment.id)}`;
+        const url = `${ENV.frontendUrl}/payment/mock?application=${encodeURIComponent(application.id)}&payment=${encodeURIComponent(payment.id)}`;
         if (!payment.providerReference) {
           payment.providerReference = `mock_${payment.id}`;
           await AppDataSource.getRepository(Payment).save(payment);
@@ -184,7 +184,7 @@ export class PaymentController {
         if (currentSession.payment_status === 'paid') {
           await markPaid(payment.id, 'stripe', paymentIntentId(currentSession), true);
           return res.json({
-            url: `${ENV.frontendUrl}/pago/exito?application=${encodeURIComponent(application.id)}&session_id=${encodeURIComponent(currentSession.id)}`,
+            url: `${ENV.frontendUrl}/payment/success?application=${encodeURIComponent(application.id)}&session_id=${encodeURIComponent(currentSession.id)}`,
             amount: payment.amount,
             currency: payment.currency,
             provider
@@ -196,8 +196,8 @@ export class PaymentController {
 
       const session = await stripe.checkout.sessions.create({
         mode: 'payment',
-        success_url: `${ENV.frontendUrl}/pago/exito?application=${encodeURIComponent(application.id)}&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${ENV.frontendUrl}/pago/cancelado?application=${encodeURIComponent(application.id)}`,
+        success_url: `${ENV.frontendUrl}/payment/success?application=${encodeURIComponent(application.id)}&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${ENV.frontendUrl}/payment/cancelled?application=${encodeURIComponent(application.id)}`,
         line_items: [{
           quantity: 1,
           price_data: {

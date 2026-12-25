@@ -9,6 +9,7 @@ import { PaymentController } from './controllers/payment.controller.js';
 import documentRoutes from './routes/document.routes.js';
 import caseworkRoutes from './routes/casework.routes.js';
 import publicTrackingRoutes from './routes/public-tracking.routes.js';
+import publicSettingsRoutes from './routes/public-settings.routes.js';
 
 export function createApp() {
   const app = express();
@@ -21,6 +22,7 @@ export function createApp() {
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
   app.use('/api/auth', authRoutes);
   app.use('/api/public', publicTrackingRoutes);
+  app.use('/api/public/settings', publicSettingsRoutes);
   app.use('/api/admin', adminRoutes);
   app.use('/api/applications', applicationRoutes);
   app.use('/api/payments', paymentRoutes);

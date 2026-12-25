@@ -11,6 +11,15 @@ export class GlobalSettings {
   @Column({ type: 'varchar', length: 3, default: 'usd' })
   currency!: string;
 
+  @Column({ type: 'varchar', length: 100, default: 'Inmigration' })
+  projectName!: string;
+
+  @Column({ type: 'varchar', length: 255, default: '' })
+  address!: string;
+
+  @Column({ type: 'varchar', length: 32, default: '' })
+  phone!: string;
+
   @Column({ type: 'varchar', length: 36, nullable: true })
   updatedBy!: string | null;
 

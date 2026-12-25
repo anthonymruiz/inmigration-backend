@@ -10,6 +10,7 @@ import { GlobalSettings } from '../models/global-settings.entity.js';
 import { GlobalSettingsChange } from '../models/global-settings-change.entity.js';
 
 const router = Router();
+const adminApplicationPageSize = 10;
 router.use(authMiddleware, adminMiddleware);
 
 router.get('/users', async (_req, res) => {
@@ -18,6 +19,14 @@ router.get('/users', async (_req, res) => {
 });
 
 router.get('/applications', async (_req, res) => {
+  const rawPage = _req.query.page;
+  if (rawPage !== undefined && typeof rawPage !== 'string') {
+    return res.status(400).json({ error: 'Page must be a positive integer' });
+  }
+  const page = rawPage === undefined ? 1 : Number(rawPage);
+  if (!Number.isSafeInteger(page) || page < 1) {
+    return res.status(400).json({ error: 'Page must be a positive integer' });
+  }
   const status = typeof _req.query.status === 'string' ? _req.query.status : undefined;
   const search = typeof _req.query.search === 'string' ? _req.query.search.trim() : '';
   const query = AppDataSource.getRepository(WorkVisaApplication)
@@ -34,13 +43,20 @@ router.get('/applications', async (_req, res) => {
       search: `%${search}%`
     });
   }
-  const mappedApplications = await query
+  const total = await query.clone().getCount();
+  const totalPages = Math.ceil(total / adminApplicationPageSize);
+  if (page > totalPages && totalPages > 0) {
+    return res.json({ items: [], total, page, pageSize: adminApplicationPageSize, totalPages });
+  }
+  const { entities, raw } = await query
+    .skip((page - 1) * adminApplicationPageSize)
+    .take(adminApplicationPageSize)
     .getRawAndEntities()
-    .then(({ entities, raw }) => entities.map((application, index) => ({
+  const items = entities.map((application, index) => ({
       ...application,
       applicant: { username: raw[index]?.username, email: raw[index]?.email }
-    })));
-  res.json(mappedApplications);
+    }));
+  return res.json({ items, total, page, pageSize: adminApplicationPageSize, totalPages });
 });
 
 router.patch('/applications/:id/status', async (req, res) => {
@@ -111,7 +127,49 @@ router.get('/settings', async (_req, res) => {
     .orderBy('change.createdAt', 'DESC')
     .limit(20)
     .getRawMany();
-  return res.json({ applicationPriceCents: settings.applicationPriceCents, currency: settings.currency, updatedAt: settings.updatedAt, changes });
+  return res.json({
+    applicationPriceCents: settings.applicationPriceCents,
+    currency: settings.currency,
+    projectName: settings.projectName,
+    address: settings.address,
+    phone: settings.phone,
+    updatedAt: settings.updatedAt,
+    changes
+  });
+});
+
+router.patch('/settings/site', async (req: AuthRequest, res) => {
+  const { projectName, address, phone } = req.body ?? {};
+  if (typeof projectName !== 'string' || !projectName.trim() || projectName.trim().length > 100) {
+    return res.status(400).json({ error: 'Project name must contain 1 to 100 characters' });
+  }
+  if (typeof address !== 'string' || address.trim().length > 255) {
+    return res.status(400).json({ error: 'Address must contain no more than 255 characters' });
+  }
+  if (typeof phone !== 'string' || phone.trim().length > 32) {
+    return res.status(400).json({ error: 'Phone must contain no more than 32 characters' });
+  }
+  const updated = await AppDataSource.transaction(async manager => {
+    const repository = manager.getRepository(GlobalSettings);
+    const settings = await repository.findOne({
+      where: { id: 'global' },
+      lock: { mode: 'pessimistic_write' }
+    });
+    if (!settings) return null;
+    settings.projectName = projectName.trim();
+    settings.address = address.trim();
+    settings.phone = phone.trim();
+    settings.updatedBy = req.auth!.sub;
+    const saved = await repository.save(settings);
+    return {
+      projectName: saved.projectName,
+      address: saved.address,
+      phone: saved.phone,
+      updatedAt: saved.updatedAt
+    };
+  });
+  if (!updated) return res.status(503).json({ error: 'Global settings have not been initialized' });
+  return res.json(updated);
 });
 
 router.patch('/settings/payment', async (req: AuthRequest, res) => {
