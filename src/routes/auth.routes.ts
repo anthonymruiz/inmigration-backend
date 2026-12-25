@@ -1,0 +1,14 @@
+import { Router } from 'express';
+import { AuthController } from '../controllers/auth.controller.js';
+import { authMiddleware } from '../middlewares/auth.middleware.js';
+
+const router = Router();
+const controller = new AuthController();
+
+router.post('/register', controller.register.bind(controller));
+router.post('/login', controller.login.bind(controller));
+router.post('/otp/send', controller.sendOtp.bind(controller));
+router.post('/otp/verify', controller.verifyOtp.bind(controller));
+router.patch('/preferences/language', authMiddleware, controller.updateLanguage.bind(controller));
+
+export default router;
