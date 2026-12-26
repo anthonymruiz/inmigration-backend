@@ -5,7 +5,7 @@ import { User } from '../models/user.entity.js';
 import { ApplicationStatus, WorkVisaApplication } from '../models/application.entity.js';
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { AuthRequest, adminMiddleware, authMiddleware, superAdminMiddleware } from '../middlewares/auth.middleware.js';
-import { findBlockingApplication, lockApplicant } from '../services/application-rules.js';
+import { lockApplicant } from '../services/application-rules.js';
 import { GlobalSettings } from '../models/global-settings.entity.js';
 import { GlobalSettingsChange } from '../models/global-settings-change.entity.js';
 import { UserRole } from '../models/user.entity.js';
@@ -243,6 +243,14 @@ router.get('/applications', async (_req, res) => {
     return res.status(400).json({ error: 'Page must be a positive integer' });
   }
   const status = typeof _req.query.status === 'string' ? _req.query.status : undefined;
+  if (_req.query.paymentStatus !== undefined && typeof _req.query.paymentStatus !== 'string') {
+    return res.status(400).json({ error: 'Invalid payment status filter' });
+  }
+  const paymentStatus = typeof _req.query.paymentStatus === 'string' ? _req.query.paymentStatus : undefined;
+  const paymentStatuses = new Set<string>([...Object.values(PaymentStatus), 'none']);
+  if (paymentStatus !== undefined && paymentStatus !== 'all' && !paymentStatuses.has(paymentStatus)) {
+    return res.status(400).json({ error: 'Invalid payment status filter' });
+  }
   const search = typeof _req.query.search === 'string' ? _req.query.search.trim() : '';
   const query = AppDataSource.getRepository(WorkVisaApplication)
     .createQueryBuilder('application')
@@ -251,8 +259,37 @@ router.get('/applications', async (_req, res) => {
     .select('application')
     .addSelect('user.username', 'username')
     .addSelect('user.email', 'email')
-    .orderBy('application.createdAt', 'DESC');
+    .addSelect(subQuery => subQuery.select('payment.status').from(Payment, 'payment')
+      .where('BINARY payment.applicationId = BINARY application.id')
+      .orderBy('payment.createdAt', 'DESC').addOrderBy('payment.id', 'DESC').limit(1), 'paymentStatus')
+    .addSelect(subQuery => subQuery.select('payment.amount').from(Payment, 'payment')
+      .where('BINARY payment.applicationId = BINARY application.id')
+      .orderBy('payment.createdAt', 'DESC').addOrderBy('payment.id', 'DESC').limit(1), 'paymentAmount')
+    .addSelect(subQuery => subQuery.select('payment.currency').from(Payment, 'payment')
+      .where('BINARY payment.applicationId = BINARY application.id')
+      .orderBy('payment.createdAt', 'DESC').addOrderBy('payment.id', 'DESC').limit(1), 'paymentCurrency')
+    .addSelect(subQuery => subQuery.select('payment.createdAt').from(Payment, 'payment')
+      .where('BINARY payment.applicationId = BINARY application.id')
+      .orderBy('payment.createdAt', 'DESC').addOrderBy('payment.id', 'DESC').limit(1), 'paymentCreatedAt')
+    .orderBy('application.createdAt', 'DESC')
+    .addOrderBy('application.id', 'DESC');
   if (status) query.andWhere('application.status = :status', { status });
+  if (paymentStatus && paymentStatus !== 'all') {
+    const latestPaymentStatus = `(SELECT payment.status FROM payments payment
+      WHERE BINARY payment.applicationId = BINARY application.id
+      ORDER BY payment.createdAt DESC, payment.id DESC LIMIT 1)`;
+    if (paymentStatus === 'none') {
+      query.andWhere(`${latestPaymentStatus} IS NULL`);
+    } else if (paymentStatus === PaymentStatus.PENDING) {
+      query.andWhere(`(${latestPaymentStatus} = :paymentStatus OR
+        (${latestPaymentStatus} IS NULL AND application.status = :pendingPaymentApplicationStatus))`, {
+        paymentStatus,
+        pendingPaymentApplicationStatus: ApplicationStatus.PENDING_PAYMENT
+      });
+    } else {
+      query.andWhere(`${latestPaymentStatus} = :paymentStatus`, { paymentStatus });
+    }
+  }
   if (search) {
     query.andWhere('(application.applicationNumber LIKE :search OR user.username LIKE :search OR user.email LIKE :search)', {
       search: `%${search}%`
@@ -269,7 +306,12 @@ router.get('/applications', async (_req, res) => {
     .getRawAndEntities()
   const items = entities.map((application, index) => ({
       ...application,
-      applicant: { username: raw[index]?.username, email: raw[index]?.email }
+      applicant: { username: raw[index]?.username, email: raw[index]?.email },
+      paymentStatus: raw[index]?.paymentStatus ?? null,
+      paymentAmount: raw[index]?.paymentAmount === null || raw[index]?.paymentAmount === undefined
+        ? null : Number(raw[index].paymentAmount),
+      paymentCurrency: raw[index]?.paymentCurrency ?? null,
+      paymentCreatedAt: raw[index]?.paymentCreatedAt ?? null
     }));
   return res.json({ items, total, page, pageSize: adminApplicationPageSize, totalPages });
 });
@@ -292,15 +334,6 @@ router.patch('/applications/:id/status', async (req: AuthRequest, res) => {
       ApplicationStatus.APPROVED, ApplicationStatus.REJECTED].includes(application.status)) {
       return { kind: 'awaiting-payment' as const };
     }
-    if (req.body.status !== ApplicationStatus.REJECTED) {
-      const duplicate = await findBlockingApplication(
-        manager,
-        application.userId,
-        application.destination,
-        application.id
-      );
-      if (duplicate) return { kind: 'duplicate' as const, duplicate };
-    }
     const previousStatus = application.status;
     application.status = req.body.status;
     const saved = await repository.save(application);
@@ -320,13 +353,6 @@ router.patch('/applications/:id/status', async (req: AuthRequest, res) => {
   if (result.kind === 'not-found') return res.status(404).json({ error: 'Application not found' });
   if (result.kind === 'awaiting-payment') {
     return res.status(409).json({ error: 'The application must be paid before administrative review' });
-  }
-  if (result.kind === 'duplicate') {
-    return res.status(409).json({
-      error: 'Another application for this destination is already open or approved',
-      existingApplicationNumber: result.duplicate.applicationNumber,
-      existingStatus: result.duplicate.status
-    });
   }
   return res.json(result.application);
 });

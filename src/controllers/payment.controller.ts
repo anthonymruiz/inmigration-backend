@@ -7,11 +7,7 @@ import { ApplicationStatus, WorkVisaApplication } from '../models/application.en
 import { PaymentWebhookEvent } from '../models/payment-webhook-event.entity.js';
 import { GlobalSettings } from '../models/global-settings.entity.js';
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
-
-function stripeClient() {
-  if (!ENV.stripeSecretKey) throw new Error('STRIPE_SECRET_KEY is not configured');
-  return new Stripe(ENV.stripeSecretKey);
-}
+import { stripeClient, validateStripeSession } from '../services/stripe-payment.js';
 
 function paymentIntentId(session: Stripe.Checkout.Session): string | null {
   return typeof session.payment_intent === 'string'
@@ -32,20 +28,22 @@ async function markPaid(
 ): Promise<boolean> {
   return AppDataSource.transaction(async manager => {
     const paymentRepository = manager.getRepository(Payment);
+    const snapshot = await paymentRepository.findOneBy({ id: paymentId, provider });
+    if (!snapshot) return false;
+    const applicationRepository = manager.getRepository(WorkVisaApplication);
+    const application = await applicationRepository.findOne({
+      where: { id: snapshot.applicationId, userId: snapshot.userId },
+      lock: { mode: 'pessimistic_write' }
+    });
+    if (!application) return false;
+
     const payment = await paymentRepository.findOne({
       where: { id: paymentId, provider },
       lock: { mode: 'pessimistic_write' }
     });
-    if (!payment) return false;
+    if (!payment || payment.applicationId !== application.id || payment.userId !== application.userId) return false;
     if (payment.status === PaymentStatus.PAID || payment.status === PaymentStatus.REFUNDED) return true;
     if (payment.status !== PaymentStatus.PENDING) return false;
-
-    const applicationRepository = manager.getRepository(WorkVisaApplication);
-    const application = await applicationRepository.findOne({
-      where: { id: payment.applicationId, userId: payment.userId },
-      lock: { mode: 'pessimistic_write' }
-    });
-    if (!application) return false;
     if (![ApplicationStatus.PENDING_PAYMENT, ApplicationStatus.CANCELLED].includes(application.status)) {
       return false;
     }
@@ -70,21 +68,6 @@ async function markFailed(paymentId: string, provider: 'stripe' | 'mock'): Promi
   );
 }
 
-async function validateStripeSession(
-  session: Stripe.Checkout.Session,
-  payment: Payment
-): Promise<void> {
-  if (
-    session.metadata?.paymentId !== payment.id
-    || session.metadata?.applicationId !== payment.applicationId
-    || session.metadata?.userId !== payment.userId
-    || session.amount_total !== payment.amount
-    || session.currency?.toLowerCase() !== payment.currency.toLowerCase()
-  ) {
-    throw new Error('Stripe session does not match the stored payment');
-  }
-}
-
 export class PaymentController {
   async price(_req: Request, res: Response) {
     const settings = await AppDataSource.getRepository(GlobalSettings).findOneBy({ id: 'global' });
@@ -99,7 +82,7 @@ export class PaymentController {
     try {
       const provider = ENV.paymentMode;
       if (provider === 'stripe' && !ENV.stripeSecretKey) {
-        return res.status(503).json({ error: 'Stripe payments are not configured' });
+        return res.status(503).json({ error: 'Payments are not currently available' });
       }
 
       const paymentResult = await AppDataSource.transaction(async manager => {
@@ -223,14 +206,46 @@ export class PaymentController {
         }
       }, { idempotencyKey: `checkout_${payment.id}` });
       if (!session.url) throw new Error('Stripe did not return a checkout URL');
-      payment.stripeSessionId = session.id;
-      payment.providerReference = session.id;
-      await AppDataSource.getRepository(Payment).save(payment);
+      const persisted = await AppDataSource.transaction(async manager => {
+        const currentApplication = await manager.getRepository(WorkVisaApplication).findOne({
+          where: { id: application.id, userId: req.auth!.sub },
+          lock: { mode: 'pessimistic_write' }
+        });
+        if (!currentApplication || currentApplication.status !== ApplicationStatus.PENDING_PAYMENT) return false;
+        const currentPayment = await manager.getRepository(Payment).findOne({
+          where: {
+            id: payment.id,
+            applicationId: application.id,
+            userId: req.auth!.sub,
+            status: PaymentStatus.PENDING
+          },
+          lock: { mode: 'pessimistic_write' }
+        });
+        if (!currentPayment) return false;
+        currentPayment.stripeSessionId = session.id;
+        currentPayment.providerReference = session.id;
+        await manager.getRepository(Payment).save(currentPayment);
+        return true;
+      });
+      if (!persisted) {
+        try {
+          const orphanedSession = await stripe.checkout.sessions.retrieve(session.id);
+          validateStripeSession(orphanedSession, payment);
+          if (orphanedSession.status === 'open') await stripe.checkout.sessions.expire(session.id);
+        } catch (error) {
+          console.error('[PAYMENT CHECKOUT CLEANUP]', error);
+          return res.status(502).json({ error: 'The application is no longer payable and the payment session could not be closed' });
+        }
+        return res.status(409).json({ error: 'This application is no longer payable' });
+      }
       return res.json({ url: session.url, amount: payment.amount, currency: payment.currency, provider });
     } catch (error) {
       console.error('[PAYMENT CHECKOUT]', error);
       const message = error instanceof Error ? error.message : 'Payment checkout failed';
-      return res.status(message.includes('not configured') ? 503 : 500).json({ error: message });
+      const unavailable = message.includes('not configured');
+      return res.status(unavailable ? 503 : 500).json({
+        error: unavailable ? 'Payments are not currently available' : 'Could not start the payment. Please try again.'
+      });
     }
   }
 
@@ -313,23 +328,33 @@ export class PaymentController {
         ) {
           const session = event.data.object as Stripe.Checkout.Session;
           const payments = manager.getRepository(Payment);
-          const payment = await payments.findOne({
-            where: { stripeSessionId: session.id, provider: 'stripe' },
-            lock: { mode: 'pessimistic_write' }
-          });
-          if (!payment) throw new Error(`No payment found for Stripe session ${session.id}`);
-          await validateStripeSession(session, payment);
+          const paymentSnapshot = await payments.findOneBy({ stripeSessionId: session.id, provider: 'stripe' });
+          if (!paymentSnapshot) {
+            if (event.type !== 'checkout.session.expired') {
+              throw new Error(`No payment found for Stripe session ${session.id}`);
+            }
+          } else {
+            const applicationRepository = manager.getRepository(WorkVisaApplication);
+            const application = await applicationRepository.findOne({
+              where: { id: paymentSnapshot.applicationId, userId: paymentSnapshot.userId },
+              lock: { mode: 'pessimistic_write' }
+            });
+            if (!application) throw new Error(`No application found for Stripe payment ${paymentSnapshot.id}`);
+            const payment = await payments.findOne({
+              where: { id: paymentSnapshot.id, provider: 'stripe' },
+              lock: { mode: 'pessimistic_write' }
+            });
+            if (!payment) {
+              if (event.type !== 'checkout.session.expired') {
+                throw new Error(`No payment found for Stripe session ${session.id}`);
+              }
+            } else {
+              await validateStripeSession(session, payment);
 
           if (
             (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded')
             && session.payment_status === 'paid'
           ) {
-            const applicationRepository = manager.getRepository(WorkVisaApplication);
-            const application = await applicationRepository.findOne({
-              where: { id: payment.applicationId, userId: payment.userId },
-              lock: { mode: 'pessimistic_write' }
-            });
-            if (!application) throw new Error(`No application found for Stripe payment ${payment.id}`);
             if (payment.status === PaymentStatus.PENDING || payment.status === PaymentStatus.FAILED) {
               payment.status = PaymentStatus.PAID;
               payment.paidAt = new Date();
@@ -350,6 +375,8 @@ export class PaymentController {
             if (payment.status === PaymentStatus.PENDING) {
               payment.status = PaymentStatus.FAILED;
               await payments.save(payment);
+            }
+          }
             }
           }
         } else if (event.type === 'charge.refunded') {

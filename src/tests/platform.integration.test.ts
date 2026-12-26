@@ -35,6 +35,7 @@ let api: string;
 let userId: string;
 let roleCandidateId = '';
 let applicationId: string;
+let reapplyApplicationId = '';
 let assessmentId = '';
 const auditIdsBefore = new Set<string>();
 const paginationUserIds: string[] = [];
@@ -303,12 +304,12 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     profession: 'software_engineering',
     education: 'masters',
     experience: 7,
-    offer: 'no',
     language: 'advanced',
     score: 100,
     completed: true
   }));
   assert.equal(assessment.response.status, 201);
+  assert.equal(assessment.body.offer, null);
   assessmentId = assessment.body.id;
   const assessmentList = await request('/assessments', { headers: { authorization: `Bearer ${token}` } });
   assert.equal(assessmentList.response.status, 200);
@@ -583,6 +584,23 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   applicationId = created.body.id;
   assert.equal(created.body.sourceAssessmentId, assessmentId);
   assert.match(created.body.applicationNumber, /^VA-\d{4}-\d{6}$/);
+  const applicationRepository = AppDataSource.getRepository(WorkVisaApplication);
+  for (const status of [
+    ApplicationStatus.PENDING_PAYMENT,
+    ApplicationStatus.PENDING,
+    ApplicationStatus.PROCESSED,
+    ApplicationStatus.IN_REVIEW
+  ]) {
+    await applicationRepository.update(applicationId, { status });
+    const secondOpenApplication = await request('/applications', json(token, {
+      destination: 'Alemania',
+      program: 'EU Blue Card'
+    }));
+    assert.equal(secondOpenApplication.response.status, 409);
+    assert.equal(secondOpenApplication.body.existingApplicationId, applicationId);
+    assert.equal(secondOpenApplication.body.existingStatus, status);
+  }
+  await applicationRepository.update(applicationId, { status: ApplicationStatus.DRAFT });
   const invalidProgramUpdate = await request(`/applications/${applicationId}`, {
     method: 'PUT',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -594,6 +612,11 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     program: 'EB-2 NIW'
   }));
   assert.equal(duplicateCountry.response.status, 409);
+  const unpaidDifferentDestination = await request('/applications', json(token, {
+    destination: 'Alemania',
+    program: 'EU Blue Card'
+  }));
+  assert.equal(unpaidDifferentDestination.response.status, 409);
   const invalidRegion = await request('/applications', json(token, {
     destination: 'Unión Europea',
     program: 'EU Blue Card'
@@ -609,12 +632,6 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     program: 123
   }));
   assert.equal(invalidProgramType.response.status, 400);
-  const european = await request('/applications', json(token, {
-    destination: 'Alemania',
-    program: 'EU Blue Card'
-  }));
-  assert.equal(european.response.status, 201);
-  additionalApplicationIds.push(european.body.id);
   const owned = await request(`/applications/${applicationId}`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(owned.response.status, 200);
   const updated = await request(`/applications/${applicationId}`, {
@@ -623,10 +640,9 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     body: JSON.stringify({ formData: {
       firstName: 'Test', lastName: 'Applicant', birthDate: '1990-01-01',
       nationality: 'Mexico', email, phone: '+1 555 010 0000', address: '100 Main Street',
-      passport: 'P123456', passportCountry: 'Mexico', passportIssued: '2020-01-01',
-      passportExpires: '2030-01-01', familyTravel: 'alone', education: 'Universidad',
-      degree: 'Engineering', experience: 5, sector: 'mental_health',
-      declaration: true, contract: 'no'
+      education: 'Universidad',
+      degree: 'Engineering', experience: 5, sector: 'mental_health', employmentType: 'temporary',
+      declaration: true
     } })
   });
   assert.equal(updated.response.status, 200);
@@ -653,7 +669,7 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
 
   const prematureSubmit = await request(`/applications/${applicationId}/submit`, json(token, {}));
   assert.equal(prematureSubmit.response.status, 400);
-  for (const documentType of ['passport', 'education']) {
+  for (const documentType of ['identity_document', 'resume']) {
     const form = new FormData();
     form.append('documentType', documentType);
     form.append('file', new Blob(['%PDF-1.4 integration fixture'], { type: 'application/pdf' }), `${documentType}.pdf`);
@@ -767,6 +783,17 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     assert.equal(checkout.body.amount, testPriceCents);
     const firstPaymentId = new URL(checkout.body.url).searchParams.get('payment');
     assert.ok(firstPaymentId);
+    const pendingPaymentApplications = await request(
+      `/admin/applications?paymentStatus=pending&search=${encodeURIComponent(username)}`,
+      { headers: { authorization: `Bearer ${adminToken}` } }
+    );
+    const pendingPaymentApplication = pendingPaymentApplications.body.items.find(
+      (application: { id: string }) => application.id === applicationId
+    );
+    assert.equal(pendingPaymentApplications.response.status, 200);
+    assert.equal(pendingPaymentApplication.paymentStatus, 'pending');
+    assert.equal(pendingPaymentApplication.paymentAmount, testPriceCents);
+    assert.equal(pendingPaymentApplication.paymentCurrency, 'usd');
     const simulatedFailure = await request(`/payments/applications/${applicationId}/mock/${firstPaymentId}/fail`, json(token, {}));
     assert.equal(simulatedFailure.response.status, 200);
     assert.equal(simulatedFailure.body.paymentStatus, 'failed');
@@ -779,6 +806,18 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     const simulatedSuccess = await request(`/payments/applications/${applicationId}/mock/${retryPaymentId}/confirm`, json(token, {}));
     assert.equal(simulatedSuccess.response.status, 200);
     assert.equal(simulatedSuccess.body.paymentStatus, 'paid');
+    const secondOpenApplicationAfterPayment = await request('/applications', json(token, {
+      destination: 'USA',
+      program: 'EB-2 NIW'
+    }));
+    assert.equal(secondOpenApplicationAfterPayment.response.status, 409);
+    assert.equal(secondOpenApplicationAfterPayment.body.existingApplicationId, applicationId);
+    assert.equal(secondOpenApplicationAfterPayment.body.existingStatus, ApplicationStatus.PENDING);
+    const deletePaidApplication = await request(`/applications/${applicationId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${token}` }
+    });
+    assert.equal(deletePaidApplication.response.status, 409);
     const duplicateConfirmation = await request(`/payments/applications/${applicationId}/mock/${retryPaymentId}/confirm`, json(token, {}));
     assert.equal(duplicateConfirmation.response.status, 409);
     const paidStatus = await request(`/payments/applications/${applicationId}/status`, {
@@ -897,13 +936,16 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   assert.equal(filteredAudit.response.status, 200);
   assert.equal(filteredAudit.body.total, 1);
   assert.equal(filteredAudit.body.items[0].action, 'internal_note_added');
-  const noteDay = String(filteredAudit.body.items[0].createdAt).slice(0, 10);
+  const noteTimestamp = Date.parse(String(filteredAudit.body.items[0].createdAt));
+  const noteDay = new Date(noteTimestamp).toISOString().slice(0, 10);
+  const dayBeforeNote = new Date(Date.parse(`${noteDay}T00:00:00.000Z`) - 86_400_000).toISOString().slice(0, 10);
+  const dayAfterNote = new Date(Date.parse(`${noteDay}T00:00:00.000Z`) + 86_400_000).toISOString().slice(0, 10);
   const dateFilteredAudit = await request(`/admin/audit?${new URLSearchParams({
     applicationId,
     action: 'internal_note_added',
     actorUsername: 'admin',
-    dateFrom: noteDay,
-    dateTo: noteDay
+    dateFrom: dayBeforeNote,
+    dateTo: dayAfterNote
   })}`, { headers: { authorization: `Bearer ${adminToken}` } });
   assert.equal(dateFilteredAudit.response.status, 200);
   assert.equal(dateFilteredAudit.body.total, 1);
@@ -923,13 +965,23 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     headers: { authorization: `Bearer ${adminToken}` }
   });
   assert.equal(adminList.response.status, 200);
-  assert.equal(adminList.body.total, 2);
+  assert.equal(adminList.body.total, 1);
   assert.equal(adminList.body.page, 1);
   assert.equal(adminList.body.pageSize, 10);
   assert.equal(adminList.body.totalPages, 1);
-  assert.equal(adminList.body.items.length, 2);
+  assert.equal(adminList.body.items.length, 1);
   assert.ok(adminList.body.items.every((application: { applicant: { email: string } }) => application.applicant.email === email));
-  assert.equal(adminList.body.items.find((application: { id: string }) => application.id === applicationId)?.formData.firstName, 'Test');
+  const listedApplication = adminList.body.items.find((application: { id: string }) => application.id === applicationId);
+  assert.equal(listedApplication?.formData.firstName, 'Test');
+  assert.ok(listedApplication?.paymentStatus === null || ['paid', 'refunded'].includes(listedApplication.paymentStatus));
+  const noPaymentApplications = await request('/admin/applications?paymentStatus=none&search=' + encodeURIComponent(username), {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(noPaymentApplications.body.items.length, 0);
+  const invalidPaymentFilter = await request('/admin/applications?paymentStatus=unknown', {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(invalidPaymentFilter.response.status, 400);
   const invalidAdminPage = await request('/admin/applications?page=0', {
     headers: { authorization: `Bearer ${adminToken}` }
   });
@@ -939,7 +991,7 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   });
   assert.equal(outOfRangeAdminPage.response.status, 200);
   assert.equal(outOfRangeAdminPage.body.items.length, 0);
-  assert.equal(outOfRangeAdminPage.body.total, 2);
+  assert.equal(outOfRangeAdminPage.body.total, 1);
 
   const assigned = await request(`/admin/applications/${applicationId}/assignee`, {
     method: 'PATCH',
@@ -998,6 +1050,7 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     program: 'EB-2 NIW'
   }));
   assert.equal(canReapplyAfterExpiry.response.status, 201);
+  reapplyApplicationId = canReapplyAfterExpiry.body.id;
   additionalApplicationIds.push(canReapplyAfterExpiry.body.id);
   const invalidStatus = await request(`/admin/applications/${applicationId}/status`, {
     method: 'PATCH',
@@ -1137,6 +1190,21 @@ test('anonymous application drafts can autosave, upload documents and be claimed
   assert.equal(uploaded.response.status, 201);
   assert.equal(uploaded.body.documentType, 'passport');
 
+  const blockedClaim = await request(`/applications/guest/${guestId}/claim`, {
+    ...json(token, {}),
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-application-token': guestToken
+    }
+  });
+  assert.equal(blockedClaim.response.status, 409);
+  assert.equal(blockedClaim.body.existingApplicationId, reapplyApplicationId);
+  const deleteExistingDraft = await request(`/applications/${reapplyApplicationId}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(deleteExistingDraft.response.status, 200);
   const claimed = await request(`/applications/guest/${guestId}/claim`, {
     ...json(token, {}),
     headers: {
