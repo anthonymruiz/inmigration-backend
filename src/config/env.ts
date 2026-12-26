@@ -67,7 +67,6 @@ export const ENV = {
     name: process.env.DB_NAME || 'inmigration'
   },
   jwtSecret,
-  jwtExpiresIn: process.env.JWT_EXPIRES_IN || '8h',
   otpEnabled: otpEnabledValue === 'true',
   otpExpirationMinutes: Number(process.env.OTP_EXPIRATION_MINUTES || 10),
   paymentMode,

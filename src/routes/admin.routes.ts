@@ -608,7 +608,12 @@ router.get('/dashboard', async (_req, res) => {
         statuses: [ApplicationStatus.PENDING, ApplicationStatus.PROCESSED]
       })
       .getCount(),
-    repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.IN_REVIEW } }),
+    repository.createQueryBuilder('application')
+      .where('application.userId IS NOT NULL')
+      .andWhere('application.status IN (:...statuses)', {
+        statuses: [ApplicationStatus.IN_REVIEW, ApplicationStatus.NEEDS_ATTENTION]
+      })
+      .getCount(),
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.APPROVED } }),
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.REJECTED } }),
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.CANCELLED } }),

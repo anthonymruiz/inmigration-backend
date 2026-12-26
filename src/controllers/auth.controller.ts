@@ -62,6 +62,24 @@ export class AuthController {
     }
   }
 
+  async session(req: AuthRequest, res: Response) {
+    const user = await AppDataSource.getRepository(User).findOneBy({ id: req.auth!.sub });
+    if (!user || user.accessBlocked) return res.status(401).json({ error: 'Session expired' });
+    return res.json({ tokenVersion: user.tokenVersion, user: authService.getPublicUser(user) });
+  }
+
+  async logout(req: AuthRequest, res: Response) {
+    await AppDataSource.transaction(async manager => {
+      const repository = manager.getRepository(User);
+      const user = await repository.findOneBy({ id: req.auth!.sub });
+      if (user) {
+        user.tokenVersion += 1;
+        await repository.save(user);
+      }
+    });
+    return res.json({ loggedOut: true });
+  }
+
   async sendOtp(req: Request, res: Response) {
     if (!ENV.otpEnabled) return res.json({ enabled: false, message: 'OTP verification is disabled' });
     if (typeof req.body.email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(req.body.email)) {

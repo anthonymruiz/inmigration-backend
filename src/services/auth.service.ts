@@ -1,5 +1,5 @@
 import bcrypt from 'bcryptjs';
-import jwt, { SignOptions } from 'jsonwebtoken';
+import jwt from 'jsonwebtoken';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
 import type { SupportedLanguage } from '../langs/i18n.js';
@@ -46,13 +46,12 @@ export class AuthService {
   }
 
   generateToken(user: User) {
-    const options: SignOptions = { expiresIn: ENV.jwtExpiresIn as SignOptions['expiresIn'] };
     return jwt.sign({
       sub: user.id,
       role: user.role,
       language: user.languagePreference,
       version: user.tokenVersion
-    }, ENV.jwtSecret, options);
+    }, ENV.jwtSecret);
   }
 
   getPublicUser(user: User) {

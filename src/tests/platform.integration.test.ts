@@ -23,6 +23,7 @@ import { ApplicationRequirement } from '../models/application-requirement.entity
 import { PasswordResetToken } from '../models/password-reset-token.entity.js';
 import { AuthService } from '../services/auth.service.js';
 import Stripe from 'stripe';
+import jwt from 'jsonwebtoken';
 import { seedAdmin, seedGlobalSettings } from '../scripts/seed.js';
 import { seedDemoApplications } from '../seeds/demo-applications.seed.js';
 import { expirePendingPaymentApplication } from '../services/application-expiration.service.js';
@@ -290,6 +291,23 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   const login = await request('/auth/login', json(undefined, { login: email, password: 'SafeTestPass123' }));
   assert.equal(login.response.status, 200);
   token = login.body.token;
+  const decodedToken = jwt.decode(token);
+  assert.ok(decodedToken && typeof decodedToken === 'object');
+  assert.equal(decodedToken.exp, undefined);
+  const activeSession = await request('/auth/session', {
+    headers: { authorization: `Bearer ${token}` }
+  });
+  assert.equal(activeSession.response.status, 200);
+  assert.equal(activeSession.body.user.id, userId);
+  const logout = await request('/auth/logout', json(token, {}, 'POST'));
+  assert.equal(logout.response.status, 200);
+  assert.equal(logout.body.loggedOut, true);
+  assert.equal((await request('/auth/session', {
+    headers: { authorization: `Bearer ${token}` }
+  })).response.status, 401);
+  const relogin = await request('/auth/login', json(undefined, { login: email, password: 'SafeTestPass123' }));
+  assert.equal(relogin.response.status, 200);
+  token = relogin.body.token;
   const failedLogin = await request('/auth/login', json(undefined, { login: email, password: 'wrong-password' }));
   assert.equal(failedLogin.response.status, 401);
 
