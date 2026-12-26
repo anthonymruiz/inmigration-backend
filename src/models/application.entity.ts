@@ -6,6 +6,7 @@ export enum ApplicationStatus {
   PENDING = 'pending',
   PROCESSED = 'processed',
   IN_REVIEW = 'in_review',
+  NEEDS_ATTENTION = 'needs_attention',
   APPROVED = 'approved',
   REJECTED = 'rejected',
   CANCELLED = 'cancelled'

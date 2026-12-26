@@ -28,6 +28,7 @@ router.post('/guest/applications/:applicationId/documents', upload.single('file'
 router.get('/guest/applications/:applicationId/documents', controller.listGuest.bind(controller));
 router.use(authMiddleware);
 router.post('/applications/:applicationId/documents', upload.single('file'), controller.save.bind(controller));
+router.put('/applications/:applicationId/documents/:documentId', upload.single('file'), controller.replace.bind(controller));
 router.get('/applications/:applicationId/documents', controller.list.bind(controller));
 router.get('/:documentId/download', controller.download.bind(controller));
 

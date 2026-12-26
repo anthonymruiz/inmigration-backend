@@ -316,8 +316,39 @@ router.get('/applications', async (_req, res) => {
   return res.json({ items, total, page, pageSize: adminApplicationPageSize, totalPages });
 });
 
+router.get('/applications/:id/data', async (req, res) => {
+  const application = await AppDataSource.getRepository(WorkVisaApplication).findOne({
+    where: { id: String(req.params.id) }
+  });
+  if (!application) return res.status(404).json({ error: 'Application not found' });
+
+  const sourceAssessment = application.sourceAssessmentId && application.userId
+    ? await AppDataSource.getRepository(ProfileAssessment).findOne({
+      where: { id: application.sourceAssessmentId, userId: application.userId }
+    })
+    : null;
+  return res.json({
+    formData: application.formData || {},
+    sourceAssessment: sourceAssessment ? {
+      destination: sourceAssessment.destination,
+      region: sourceAssessment.region,
+      program: sourceAssessment.program,
+      profession: sourceAssessment.profession,
+      education: sourceAssessment.education,
+      experience: sourceAssessment.experience,
+      offer: sourceAssessment.offer,
+      language: sourceAssessment.language
+    } : null
+  });
+});
+
 router.patch('/applications/:id/status', async (req: AuthRequest, res) => {
-  const allowedStatuses = [ApplicationStatus.IN_REVIEW, ApplicationStatus.APPROVED, ApplicationStatus.REJECTED];
+  const allowedStatuses = [
+    ApplicationStatus.IN_REVIEW,
+    ApplicationStatus.NEEDS_ATTENTION,
+    ApplicationStatus.APPROVED,
+    ApplicationStatus.REJECTED
+  ];
   if (!allowedStatuses.includes(req.body.status)) {
     return res.status(400).json({ error: 'Invalid administrative status' });
   }
@@ -331,6 +362,7 @@ router.patch('/applications/:id/status', async (req: AuthRequest, res) => {
     });
     if (!application?.userId || application.userId !== target.userId) return { kind: 'not-found' as const };
     if (![ApplicationStatus.PENDING, ApplicationStatus.PROCESSED, ApplicationStatus.IN_REVIEW,
+      ApplicationStatus.NEEDS_ATTENTION,
       ApplicationStatus.APPROVED, ApplicationStatus.REJECTED].includes(application.status)) {
       return { kind: 'awaiting-payment' as const };
     }

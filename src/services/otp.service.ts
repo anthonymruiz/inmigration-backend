@@ -3,6 +3,7 @@ import nodemailer from 'nodemailer';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
 import { t } from '../langs/i18n.js';
+import type { SupportedLanguage } from '../langs/i18n.js';
 import { EmailOtp } from '../models/otp.entity.js';
 
 export class OtpConfigurationError extends Error {}
@@ -14,7 +15,7 @@ export class OtpRateLimitError extends Error {
 }
 
 export class OtpService {
-  async send(email: string, language: 'en' | 'es' = 'en') {
+  async send(email: string, language: SupportedLanguage = 'en') {
     if (!ENV.otpEnabled) return { enabled: false };
     const smtpHost = process.env.SMTP_HOST;
     const from = process.env.SMTP_FROM || process.env.SMTP_USER;

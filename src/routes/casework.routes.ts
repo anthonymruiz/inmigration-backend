@@ -46,7 +46,8 @@ router.get('/:applicationId/appointments', async (req: AuthRequest, res) => {
   if (!await canAccess(applicationId, req)) return res.status(404).json({ error: 'Application not found' });
   const appointments = await AppDataSource.getRepository(ApplicationAppointment).find({
     where: { applicationId },
-    order: { scheduledAt: 'ASC' }
+    order: { updatedAt: 'DESC' },
+    take: 1
   });
   return res.json(appointments);
 });
@@ -58,25 +59,38 @@ router.post('/:applicationId/appointments', adminMiddleware, async (req: AuthReq
   if (!req.body.scheduledAt || Number.isNaN(scheduledAt.getTime()) || scheduledAt <= new Date()) {
     return res.status(400).json({ error: 'Appointment date must be in the future' });
   }
-  const appointment = await AppDataSource.transaction(async manager => {
+  const result = await AppDataSource.transaction(async manager => {
+    const application = await manager.getRepository(WorkVisaApplication).findOne({
+      where: { id: applicationId },
+      lock: { mode: 'pessimistic_write' }
+    });
+    if (!application) return null;
+
     const repository = manager.getRepository(ApplicationAppointment);
-    const saved = await repository.save(repository.create({
-      applicationId,
-      scheduledAt,
-      notes: typeof req.body.notes === 'string' ? req.body.notes.slice(0, 500) : null
-    }));
+    const existing = await repository.find({
+      where: { applicationId },
+      order: { updatedAt: 'DESC', createdAt: 'DESC', id: 'DESC' }
+    });
+    const appointment = existing[0] ?? repository.create({ applicationId });
+    appointment.scheduledAt = scheduledAt;
+    appointment.status = 'scheduled';
+    appointment.notes = typeof req.body.notes === 'string' ? req.body.notes.slice(0, 500) : null;
+    const saved = await repository.save(appointment);
+    if (existing.length > 1) await repository.remove(existing.slice(1));
+
     await recordAudit(manager, {
       applicationId,
       actorId: req.auth!.sub,
       action: 'appointment_scheduled',
       entityType: 'appointment',
       entityId: saved.id,
-      details: { scheduledAt: saved.scheduledAt.toISOString() },
+      details: { scheduledAt: saved.scheduledAt.toISOString(), replaced: existing.length > 0 },
       visibleToApplicant: true
     });
-    return saved;
+    return { appointment: saved, replaced: existing.length > 0 };
   });
-  return res.status(201).json(appointment);
+  if (!result) return res.status(404).json({ error: 'Application not found' });
+  return res.status(result.replaced ? 200 : 201).json(result.appointment);
 });
 
 router.get('/:applicationId/requirements', async (req: AuthRequest, res) => {

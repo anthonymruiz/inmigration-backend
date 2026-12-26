@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { unlink } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { AppDataSource } from '../config/database.js';
 import { AuthRequest } from '../middlewares/auth.middleware.js';
 import { ApplicationDocument } from '../models/application-document.entity.js';
@@ -10,6 +11,16 @@ import { findGuestApplication, guestTokenFromRequest } from '../services/guest-a
 const uploadDirectory = join(process.cwd(), 'uploads');
 
 export class DocumentController {
+  private async discardUploadedFile(filename: string): Promise<void> {
+    try {
+      await unlink(join(uploadDirectory, basename(filename)));
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') return;
+      console.error('[DOCUMENT FILE CLEANUP]', error);
+      throw error;
+    }
+  }
+
   async saveGuest(req: AuthRequest, res: Response) {
     const applicationId = String(req.params.applicationId);
     const application = await findGuestApplication(applicationId, guestTokenFromRequest(req));
@@ -78,6 +89,59 @@ export class DocumentController {
       size: document.size,
       status: document.status
     });
+  }
+
+  async replace(req: AuthRequest, res: Response) {
+    if (!req.file) return res.status(400).json({ error: 'A supported document is required' });
+    const applicationId = String(req.params.applicationId);
+    const documentId = String(req.params.documentId);
+    let replacementSaved = false;
+    try {
+      const application = await AppDataSource.getRepository(WorkVisaApplication).findOne({
+        where: { id: applicationId, userId: req.auth!.sub }
+      });
+      if (!application) return res.status(404).json({ error: 'Application not found' });
+      if (application.status !== ApplicationStatus.PENDING) {
+        return res.status(409).json({ error: 'Documents can only be replaced while waiting for review' });
+      }
+
+      const repository = AppDataSource.getRepository(ApplicationDocument);
+      const document = await repository.findOne({
+        where: { id: documentId, applicationId, userId: req.auth!.sub }
+      });
+      if (!document) return res.status(404).json({ error: 'Document not found' });
+
+      const previousStoredName = document.storedName;
+      document.originalName = req.file.originalname;
+      document.storedName = req.file.filename;
+      document.mimeType = req.file.mimetype;
+      document.size = req.file.size;
+      document.status = 'pending_review';
+      const saved = await repository.save(document);
+      replacementSaved = true;
+
+      const responseDocument = {
+        id: saved.id,
+        originalName: saved.originalName,
+        mimeType: saved.mimeType,
+        documentType: saved.documentType,
+        size: saved.size,
+        status: saved.status,
+        createdAt: saved.createdAt
+      };
+      try {
+        if (previousStoredName !== saved.storedName) await this.discardUploadedFile(previousStoredName);
+      } catch {
+        return res.status(500).json({
+          updated: true,
+          document: responseDocument,
+          error: 'Document was replaced, but the previous file could not be removed'
+        });
+      }
+      return res.json(responseDocument);
+    } finally {
+      if (!replacementSaved) await this.discardUploadedFile(req.file.filename);
+    }
   }
 
   async list(req: AuthRequest, res: Response) {

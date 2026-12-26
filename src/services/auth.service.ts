@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import jwt, { SignOptions } from 'jsonwebtoken';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
+import type { SupportedLanguage } from '../langs/i18n.js';
 import { User } from '../models/user.entity.js';
 import { validatePassword } from './password-validation.js';
 
@@ -12,7 +13,7 @@ export class AuthService {
     return AppDataSource.getRepository(User);
   }
 
-  async register(email: string, username: string, password: string, languagePreference = 'en') {
+  async register(email: string, username: string, password: string, languagePreference: SupportedLanguage = 'en') {
     if (typeof email !== 'string' || email.length > 254 || !EMAIL_PATTERN.test(email)) {
       throw new Error('A valid email address is required');
     }
@@ -27,7 +28,7 @@ export class AuthService {
       email: normalizedEmail,
       username,
       password: await bcrypt.hash(password, 10),
-      languagePreference: languagePreference === 'es' ? 'es' : 'en',
+      languagePreference,
       emailVerified: !ENV.otpEnabled
     });
     return this.repository.save(user);

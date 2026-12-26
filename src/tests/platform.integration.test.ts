@@ -562,10 +562,19 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   });
   assert.equal(language.response.status, 200);
   assert.equal(language.body.languagePreference, 'en');
+  for (const languageCode of ['fr', 'pt']) {
+    const languageUpdate = await request('/auth/preferences/language', {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ language: languageCode })
+    });
+    assert.equal(languageUpdate.response.status, 200);
+    assert.equal(languageUpdate.body.languagePreference, languageCode);
+  }
   const invalidLanguage = await request('/auth/preferences/language', {
     method: 'PATCH',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ language: 'fr' })
+    body: JSON.stringify({ language: 'it' })
   });
   assert.equal(invalidLanguage.response.status, 400);
 
@@ -584,6 +593,17 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   applicationId = created.body.id;
   assert.equal(created.body.sourceAssessmentId, assessmentId);
   assert.match(created.body.applicationNumber, /^VA-\d{4}-\d{6}$/);
+  const applicationData = await request(`/admin/applications/${applicationId}/data`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(applicationData.response.status, 200);
+  assert.equal(applicationData.body.formData.firstName, 'Test');
+  assert.equal(applicationData.body.sourceAssessment.profession, 'software_engineering');
+  const applicantCannotReadAdminApplicationData = await request(
+    `/admin/applications/${applicationId}/data`,
+    { headers: { authorization: `Bearer ${token}` } }
+  );
+  assert.equal(applicantCannotReadAdminApplicationData.response.status, 403);
   const applicationRepository = AppDataSource.getRepository(WorkVisaApplication);
   for (const status of [
     ApplicationStatus.PENDING_PAYMENT,
@@ -596,9 +616,18 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
       destination: 'Alemania',
       program: 'EU Blue Card'
     }));
-    assert.equal(secondOpenApplication.response.status, 409);
-    assert.equal(secondOpenApplication.body.existingApplicationId, applicationId);
-    assert.equal(secondOpenApplication.body.existingStatus, status);
+    if (status === ApplicationStatus.PENDING_PAYMENT) {
+      assert.equal(secondOpenApplication.response.status, 409);
+      assert.equal(secondOpenApplication.body.existingApplicationId, applicationId);
+      assert.equal(secondOpenApplication.body.existingStatus, status);
+    } else {
+      assert.equal(secondOpenApplication.response.status, 201);
+      const removeCompletedCaseDraft = await request(`/applications/${secondOpenApplication.body.id}`, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${token}` }
+      });
+      assert.equal(removeCompletedCaseDraft.response.status, 200);
+    }
   }
   await applicationRepository.update(applicationId, { status: ApplicationStatus.DRAFT });
   const invalidProgramUpdate = await request(`/applications/${applicationId}`, {
@@ -686,9 +715,22 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   });
   assert.equal(documentList.response.status, 200);
   assert.equal(documentList.body.length, 2);
+  const adminDocumentList = await request(`/documents/applications/${applicationId}/documents`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(adminDocumentList.response.status, 200);
+  assert.equal(adminDocumentList.body.length, 2);
   const documentId = documentList.body[0].id;
+  const identityDocument = documentList.body.find(
+    (document: { documentType: string }) => document.documentType === 'identity_document'
+  );
+  assert.ok(identityDocument);
   const downloaded = await request(`/documents/${documentId}/download`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(downloaded.response.status, 200);
+  const adminDownloaded = await request(`/documents/${documentId}/download`, {
+    headers: { authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(adminDownloaded.response.status, 200);
 
   const submitted = await request(`/applications/${applicationId}/submit`, json(token, {}));
   assert.equal(submitted.response.status, 200);
@@ -721,6 +763,13 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     body: JSON.stringify({ destination: 'Alemania' })
   });
   assert.equal(editSubmitted.response.status, 409);
+  const earlyReplacement = new FormData();
+  earlyReplacement.append('file', new Blob(['%PDF-1.4 early replacement'], { type: 'application/pdf' }), 'early-replacement.pdf');
+  const replacementBeforePayment = await request(
+    `/documents/applications/${applicationId}/documents/${identityDocument.id}`,
+    { method: 'PUT', headers: { authorization: `Bearer ${token}` }, body: earlyReplacement }
+  );
+  assert.equal(replacementBeforePayment.response.status, 409);
 
   const paymentStatus = await request(`/payments/applications/${applicationId}/status`, {
     headers: { authorization: `Bearer ${token}` }
@@ -806,13 +855,40 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     const simulatedSuccess = await request(`/payments/applications/${applicationId}/mock/${retryPaymentId}/confirm`, json(token, {}));
     assert.equal(simulatedSuccess.response.status, 200);
     assert.equal(simulatedSuccess.body.paymentStatus, 'paid');
+    const replacement = new FormData();
+    replacement.append('file', new Blob(['%PDF-1.4 replacement fixture'], { type: 'application/pdf' }), 'identity-document-updated.pdf');
+    const replacedDocument = await request(
+      `/documents/applications/${applicationId}/documents/${identityDocument.id}`,
+      { method: 'PUT', headers: { authorization: `Bearer ${token}` }, body: replacement }
+    );
+    assert.equal(replacedDocument.response.status, 200);
+    assert.equal(replacedDocument.body.id, identityDocument.id);
+    assert.equal(replacedDocument.body.originalName, 'identity-document-updated.pdf');
+    assert.equal(replacedDocument.body.status, 'pending_review');
+    const needsAttentionBeforeNewApplication = await request(
+      `/admin/applications/${applicationId}/status`,
+      json(adminToken, { status: 'needs_attention' }, 'PATCH')
+    );
+    assert.equal(needsAttentionBeforeNewApplication.response.status, 200);
     const secondOpenApplicationAfterPayment = await request('/applications', json(token, {
       destination: 'USA',
       program: 'EB-2 NIW'
     }));
-    assert.equal(secondOpenApplicationAfterPayment.response.status, 409);
-    assert.equal(secondOpenApplicationAfterPayment.body.existingApplicationId, applicationId);
-    assert.equal(secondOpenApplicationAfterPayment.body.existingStatus, ApplicationStatus.PENDING);
+    assert.equal(secondOpenApplicationAfterPayment.response.status, 201);
+    const newDraftApplicationId = secondOpenApplicationAfterPayment.body.id;
+    const secondUnpaidDraft = await request('/applications', json(token, {
+      destination: 'Alemania',
+      program: 'EU Blue Card'
+    }));
+    assert.equal(secondUnpaidDraft.response.status, 409);
+    assert.equal(secondUnpaidDraft.body.existingApplicationId, newDraftApplicationId);
+    assert.equal(secondUnpaidDraft.body.existingStatus, ApplicationStatus.DRAFT);
+    const deleteNewDraft = await request(`/applications/${newDraftApplicationId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${token}` }
+    });
+    assert.equal(deleteNewDraft.response.status, 200);
+    await applicationRepository.update(applicationId, { status: ApplicationStatus.PENDING });
     const deletePaidApplication = await request(`/applications/${applicationId}`, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${token}` }
@@ -868,9 +944,19 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     notes: 'Document review'
   }));
   assert.equal(appointment.response.status, 201);
+  const replacementDate = new Date(Date.now() + 2 * 86400000).toISOString();
+  const replacementAppointment = await request(`/applications/${applicationId}/appointments`, json(adminToken, {
+    scheduledAt: replacementDate,
+    notes: 'Rescheduled document review'
+  }));
+  assert.equal(replacementAppointment.response.status, 200);
+  assert.equal(replacementAppointment.body.id, appointment.body.id);
+  assert.equal(replacementAppointment.body.notes, 'Rescheduled document review');
   const appointments = await request(`/applications/${applicationId}/appointments`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(appointments.response.status, 200);
   assert.equal(appointments.body.length, 1);
+  assert.equal(appointments.body[0].id, appointment.body.id);
+  assert.equal(appointments.body[0].notes, 'Rescheduled document review');
   const createdRequirement = await request(`/applications/${applicationId}/requirements`, json(adminToken, {
     title: 'Updated employment history',
     description: 'Upload the signed record from your previous employer.'
@@ -1004,6 +1090,11 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     status: 'approved'
   }, 'PATCH'));
   assert.equal(applicantCannotApprove.response.status, 403);
+  const needsAttentionStatus = await request(`/admin/applications/${applicationId}/status`, json(adminToken, {
+    status: 'needs_attention'
+  }, 'PATCH'));
+  assert.equal(needsAttentionStatus.response.status, 200);
+  assert.equal(needsAttentionStatus.body.status, 'needs_attention');
   for (const statusValue of ['approved', 'rejected']) {
     const pendingDecision = await request(`/admin/applications/${applicationId}/status`, json(adminToken, {
       status: statusValue
@@ -1018,6 +1109,13 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
   });
   assert.equal(status.response.status, 200);
   assert.equal(status.body.status, 'in_review');
+  const replacementAfterReviewStarted = new FormData();
+  replacementAfterReviewStarted.append('file', new Blob(['%PDF-1.4 blocked replacement'], { type: 'application/pdf' }), 'blocked-replacement.pdf');
+  const replacementDuringReview = await request(
+    `/documents/applications/${applicationId}/documents/${identityDocument.id}`,
+    { method: 'PUT', headers: { authorization: `Bearer ${token}` }, body: replacementAfterReviewStarted }
+  );
+  assert.equal(replacementDuringReview.response.status, 409);
   const rejectedStatus = await request(`/admin/applications/${applicationId}/status`, {
     method: 'PATCH',
     headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },

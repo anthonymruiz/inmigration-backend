@@ -4,10 +4,7 @@ import { User } from '../models/user.entity.js';
 
 const OPEN_APPLICATION_STATUSES = [
   ApplicationStatus.DRAFT,
-  ApplicationStatus.PENDING_PAYMENT,
-  ApplicationStatus.PENDING,
-  ApplicationStatus.PROCESSED,
-  ApplicationStatus.IN_REVIEW
+  ApplicationStatus.PENDING_PAYMENT
 ];
 
 export const SUPPORTED_WORK_DESTINATIONS = [

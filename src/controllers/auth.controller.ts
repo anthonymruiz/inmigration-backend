@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
-import { t } from '../langs/i18n.js';
+import { isSupportedLanguage, t } from '../langs/i18n.js';
 import { User } from '../models/user.entity.js';
 import { AuthService } from '../services/auth.service.js';
 import { OtpConfigurationError, OtpDeliveryError, OtpRateLimitError, OtpService } from '../services/otp.service.js';
@@ -18,13 +18,15 @@ const otpService = new OtpService();
 
 export class AuthController {
   async register(req: Request, res: Response) {
-    const languagePreference = req.body.languagePreference === 'es' ? 'es' : 'en';
+    const languagePreference = isSupportedLanguage(req.body.languagePreference) ? req.body.languagePreference : 'en';
     try {
       const { email, username, password } = req.body;
       if (!email || !username || !password) return res.status(400).json({ error: 'Email, username and password are required' });
       const user = await authService.register(email, username, password, languagePreference);
       try {
-        if (ENV.otpEnabled) await otpService.send(user.email, user.languagePreference === 'es' ? 'es' : 'en');
+        if (ENV.otpEnabled) {
+          await otpService.send(user.email, isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en');
+        }
       } catch (error) {
         await AppDataSource.getRepository(User).delete({ id: user.id });
         throw error;
@@ -70,10 +72,10 @@ export class AuthController {
       return res.json({ enabled: true, message: t(req.body.language || 'en', 'otpSent') });
     }
     try {
-      await otpService.send(user.email, user.languagePreference === 'es' ? 'es' : 'en');
+      await otpService.send(user.email, isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en');
     } catch (error) {
       if (error instanceof OtpRateLimitError) {
-        const language = user.languagePreference === 'es' ? 'es' : 'en';
+        const language = isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en';
         return res.status(429).json({
           error: t(language, 'otpRateLimit').replace('{seconds}', String(error.retryAfterSeconds)),
           retryAfterSeconds: error.retryAfterSeconds
@@ -105,7 +107,7 @@ export class AuthController {
 
   async updateLanguage(req: AuthRequest, res: Response) {
     const language = req.body.language;
-    if (!['en', 'es'].includes(language)) return res.status(400).json({ error: 'Language must be en or es' });
+    if (!isSupportedLanguage(language)) return res.status(400).json({ error: 'Language must be en, es, fr, or pt' });
     const result = await AppDataSource.getRepository(User).update({ id: req.auth!.sub }, { languagePreference: language });
     if (!result.affected) return res.status(404).json({ error: 'User not found' });
     return res.json({ languagePreference: language });
@@ -117,7 +119,7 @@ export class AuthController {
       return res.status(400).json({ error: 'A valid email address is required' });
     }
     const genericResponse = {
-      message: t(req.body?.language === 'es' ? 'es' : 'en', 'passwordResetRequestAccepted')
+      message: t(req.body?.language, 'passwordResetRequestAccepted')
     };
     const userRepository = AppDataSource.getRepository(User);
     const user = await userRepository.findOne({ where: { email } });
@@ -149,7 +151,7 @@ export class AuthController {
           port: ENV.smtpPort,
           auth: ENV.smtpUser ? { user: ENV.smtpUser, pass: ENV.smtpPass } : undefined
         });
-        const language = user.languagePreference === 'es' ? 'es' : 'en';
+        const language = isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en';
         await transporter.sendMail({
           from: ENV.smtpFrom,
           to: user.email,
@@ -198,6 +200,6 @@ export class AuthController {
       return 'updated' as const;
     });
     if (result === 'invalid') return res.status(400).json({ error: 'Invalid or expired reset link' });
-    return res.json({ message: t(req.body?.language === 'es' ? 'es' : 'en', 'passwordResetSuccess') });
+    return res.json({ message: t(req.body?.language, 'passwordResetSuccess') });
   }
 }
