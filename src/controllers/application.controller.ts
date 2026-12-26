@@ -1,13 +1,23 @@
 import { Request, Response } from 'express';
+import { unlink } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import Stripe from 'stripe';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
 import { IsNull } from 'typeorm';
 import { AuthRequest } from '../middlewares/auth.middleware.js';
 import { ApplicationStatus, WorkVisaApplication } from '../models/application.entity.js';
 import { ApplicationDocument } from '../models/application-document.entity.js';
+import { ApplicationAppointment } from '../models/application-appointment.entity.js';
+import { ApplicationAuditEvent } from '../models/application-audit-event.entity.js';
+import { ApplicationMessage } from '../models/application-message.entity.js';
+import { ApplicationNote } from '../models/application-note.entity.js';
+import { ApplicationRequirement } from '../models/application-requirement.entity.js';
+import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { ProfileAssessment } from '../models/profile-assessment.entity.js';
+import { stripeClient, validateStripeSession } from '../services/stripe-payment.js';
 import {
-  findBlockingApplication,
+  findOpenApplication,
   isSupportedProgram,
   isSupportedWorkDestination,
   lockApplicant,
@@ -35,8 +45,31 @@ function dateValue(value: unknown): Date | null {
   return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? null : date;
 }
 
-function isSignedContract(value: unknown): boolean {
-  return typeof value === 'string' && ['yes', 'sí', 'si', 'signed'].includes(value.trim().toLowerCase());
+async function expireStripeSession(
+  stripe: Stripe,
+  payment: Payment
+): Promise<'closed' | 'paid' | 'in-progress'> {
+  let session = await stripe.checkout.sessions.retrieve(payment.stripeSessionId!);
+  validateStripeSession(session, payment);
+  if (session.payment_status === 'paid') return 'paid';
+
+  if (session.status === 'open') {
+    try {
+      session = await stripe.checkout.sessions.expire(session.id);
+    } catch (error) {
+      const latest = await stripe.checkout.sessions.retrieve(session.id);
+      validateStripeSession(latest, payment);
+      if (
+        latest.status !== 'expired'
+        && !(latest.status === 'complete' && payment.status === PaymentStatus.FAILED)
+      ) throw error;
+      session = latest;
+    }
+  }
+
+  if (session.status === 'expired') return 'closed';
+  if (session.status === 'complete' && payment.status === PaymentStatus.FAILED) return 'closed';
+  return 'in-progress';
 }
 
 function guestDraftData(body: unknown): { destination: string; program: string; formData: Record<string, unknown> } | null {
@@ -112,8 +145,8 @@ export class ApplicationController {
       if (!application) return { kind: 'not-found' as const };
       if (application.status !== ApplicationStatus.DRAFT) return { kind: 'not-editable' as const };
       if (!await lockApplicant(manager, req.auth!.sub)) return { kind: 'missing-user' as const };
-      const duplicate = await findBlockingApplication(manager, req.auth!.sub, application.destination);
-      if (duplicate) return { kind: 'duplicate' as const, duplicate };
+      const openApplication = await findOpenApplication(manager, req.auth!.sub);
+      if (openApplication) return { kind: 'open-existing' as const, openApplication };
 
       application.userId = req.auth!.sub;
       application.guestTokenHash = null;
@@ -127,11 +160,12 @@ export class ApplicationController {
     if (result.kind === 'not-found') return res.status(404).json({ error: 'Application draft not found' });
     if (result.kind === 'not-editable') return res.status(409).json({ error: 'This application draft can no longer be claimed' });
     if (result.kind === 'missing-user') return res.status(404).json({ error: 'Applicant not found' });
-    if (result.kind === 'duplicate') {
+    if (result.kind === 'open-existing') {
       return res.status(409).json({
-        error: 'An application for this destination is already open or approved',
-        existingApplicationNumber: result.duplicate.applicationNumber,
-        existingStatus: result.duplicate.status
+        error: 'You already have an open application. Continue it or close it before starting another',
+        existingApplicationId: result.openApplication.id,
+        existingApplicationNumber: result.openApplication.applicationNumber,
+        existingStatus: result.openApplication.status
       });
     }
     return res.json(publicApplication(result.application));
@@ -169,8 +203,8 @@ export class ApplicationController {
       if (sourceAssessmentId && !await manager.getRepository(ProfileAssessment).exist({
         where: { id: sourceAssessmentId, userId }
       })) return { kind: 'invalid-assessment' as const };
-      const duplicate = await findBlockingApplication(manager, userId, destination);
-      if (duplicate) return { kind: 'duplicate' as const, duplicate };
+      const openApplication = await findOpenApplication(manager, userId);
+      if (openApplication) return { kind: 'open-existing' as const, openApplication };
 
       const repository = manager.getRepository(WorkVisaApplication);
       let number = applicationNumber();
@@ -191,11 +225,12 @@ export class ApplicationController {
     });
     if (result.kind === 'missing-user') return res.status(404).json({ error: 'Applicant not found' });
     if (result.kind === 'invalid-assessment') return res.status(400).json({ error: 'Source assessment is invalid' });
-    if (result.kind === 'duplicate') {
+    if (result.kind === 'open-existing') {
       return res.status(409).json({
-        error: 'An application for this destination is already open or approved',
-        existingApplicationNumber: result.duplicate.applicationNumber,
-        existingStatus: result.duplicate.status
+        error: 'You already have an open application. Continue it or close it before starting another',
+        existingApplicationId: result.openApplication.id,
+        existingApplicationNumber: result.openApplication.applicationNumber,
+        existingStatus: result.openApplication.status
       });
     }
     return res.status(201).json(result.application);
@@ -237,8 +272,8 @@ export class ApplicationController {
         && normalizeDestination(destination) !== normalizeDestination(application.destination)) {
         return { kind: 'submitted-destination' as const };
       }
-      const duplicate = await findBlockingApplication(manager, userId, destination, application.id);
-      if (duplicate) return { kind: 'duplicate' as const, duplicate };
+      const openApplication = await findOpenApplication(manager, userId, application.id);
+      if (openApplication) return { kind: 'open-existing' as const, openApplication };
 
       const program = typeof req.body.program === 'string' ? req.body.program.trim() : application.program;
       if (program && !isSupportedProgram(destination, program)) return { kind: 'invalid-program' as const };
@@ -273,14 +308,132 @@ export class ApplicationController {
     if (result.kind === 'invalid-assessment') {
       return res.status(400).json({ error: 'Source assessment is invalid' });
     }
-    if (result.kind === 'duplicate') {
+    if (result.kind === 'open-existing') {
       return res.status(409).json({
-        error: 'An application for this destination is already open or approved',
-        existingApplicationNumber: result.duplicate.applicationNumber,
-        existingStatus: result.duplicate.status
+        error: 'You already have another open application. Continue it or close it before editing a second',
+        existingApplicationId: result.openApplication.id,
+        existingApplicationNumber: result.openApplication.applicationNumber,
+        existingStatus: result.openApplication.status
       });
     }
     return res.json(result.application);
+  }
+
+  async remove(req: AuthRequest, res: Response) {
+    const applicationId = String(req.params.id);
+    const userId = req.auth!.sub;
+    const repository = AppDataSource.getRepository(WorkVisaApplication);
+    const application = await repository.findOne({ where: { id: applicationId, userId } });
+    if (!application) return res.status(404).json({ error: 'Application not found' });
+    if (![ApplicationStatus.DRAFT, ApplicationStatus.PENDING_PAYMENT].includes(application.status)) {
+      return res.status(409).json({ error: 'Only draft or unpaid applications can be deleted' });
+    }
+
+    const initialPayments = await AppDataSource.getRepository(Payment).find({
+      where: { applicationId, userId },
+      order: { createdAt: 'ASC' }
+    });
+    if (initialPayments.some(payment =>
+      payment.status === PaymentStatus.PAID || payment.status === PaymentStatus.REFUNDED
+    )) {
+      return res.status(409).json({ error: 'An application with a completed payment cannot be deleted' });
+    }
+
+    const stripePayments = initialPayments.filter(payment =>
+      payment.provider === 'stripe' && payment.stripeSessionId
+    );
+    const closedSessionIds = new Set<string>();
+    if (stripePayments.length) {
+      if (!ENV.stripeSecretKey) {
+        return res.status(503).json({ error: 'Payments are not currently available to safely close this session' });
+      }
+      const stripe = stripeClient();
+      for (const payment of stripePayments) {
+        try {
+          const result = await expireStripeSession(stripe, payment);
+          if (result === 'paid') {
+            return res.status(409).json({ error: 'This application has already been paid and cannot be deleted' });
+          }
+          if (result === 'in-progress') {
+            return res.status(409).json({ error: 'The payment is still processing and this application cannot be deleted yet' });
+          }
+          closedSessionIds.add(payment.stripeSessionId!);
+        } catch (error) {
+          console.error('[APPLICATION DELETE CHECKOUT]', error);
+          return res.status(502).json({ error: 'The payment session could not be safely closed. Please try again.' });
+        }
+      }
+    }
+
+    const result = await AppDataSource.transaction(async manager => {
+      if (!await lockApplicant(manager, userId)) return { kind: 'not-found' as const };
+      const applications = manager.getRepository(WorkVisaApplication);
+      const current = await applications.findOne({
+        where: { id: applicationId, userId },
+        lock: { mode: 'pessimistic_write' }
+      });
+      if (!current) return { kind: 'not-found' as const };
+      if (![ApplicationStatus.DRAFT, ApplicationStatus.PENDING_PAYMENT].includes(current.status)) {
+        return { kind: 'not-deletable' as const };
+      }
+
+      const payments = await manager.getRepository(Payment).find({
+        where: { applicationId, userId },
+        order: { createdAt: 'ASC' },
+        lock: { mode: 'pessimistic_write' }
+      });
+      if (payments.some(payment =>
+        payment.status === PaymentStatus.PAID || payment.status === PaymentStatus.REFUNDED
+      )) return { kind: 'paid' as const };
+      if (payments.some(payment =>
+        payment.provider === 'stripe'
+        && payment.stripeSessionId
+        && !closedSessionIds.has(payment.stripeSessionId)
+      )) return { kind: 'checkout-changed' as const };
+
+      const documents = await manager.getRepository(ApplicationDocument).find({
+        where: { applicationId },
+        select: { storedName: true }
+      });
+      await manager.getRepository(ApplicationDocument).delete({ applicationId });
+      await manager.getRepository(ApplicationMessage).delete({ applicationId });
+      await manager.getRepository(ApplicationAppointment).delete({ applicationId });
+      await manager.getRepository(ApplicationRequirement).delete({ applicationId });
+      await manager.getRepository(ApplicationNote).delete({ applicationId });
+      await manager.getRepository(ApplicationAuditEvent).delete({ applicationId });
+      await manager.getRepository(Payment).delete({ applicationId, userId });
+      await applications.delete({ id: applicationId, userId });
+      return { kind: 'deleted' as const, storedNames: documents.map(document => document.storedName) };
+    });
+
+    if (result.kind === 'not-found') return res.status(404).json({ error: 'Application not found' });
+    if (result.kind === 'not-deletable') {
+      return res.status(409).json({ error: 'Only draft or unpaid applications can be deleted' });
+    }
+    if (result.kind === 'paid') {
+      return res.status(409).json({ error: 'An application with a completed payment cannot be deleted' });
+    }
+    if (result.kind === 'checkout-changed') {
+      return res.status(409).json({ error: 'The payment checkout changed. Retry the deletion to close it safely.' });
+    }
+
+    let fileCleanupFailed = false;
+    for (const storedName of result.storedNames) {
+      try {
+        await unlink(join(process.cwd(), 'uploads', basename(storedName)));
+      } catch (error) {
+        if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') continue;
+        console.error('[APPLICATION FILE CLEANUP]', error);
+        fileCleanupFailed = true;
+      }
+    }
+    if (fileCleanupFailed) {
+      return res.status(500).json({
+        deleted: true,
+        error: 'The application was deleted, but some uploaded files could not be removed'
+      });
+    }
+    return res.json({ deleted: true });
   }
 
   async get(req: AuthRequest, res: Response) {
@@ -301,8 +454,7 @@ export class ApplicationController {
     const form = application.formData || {};
     const required = [
       'firstName', 'lastName', 'birthDate', 'nationality', 'email', 'phone', 'address',
-      'passport', 'passportCountry', 'passportIssued', 'passportExpires', 'familyTravel',
-      'education', 'degree', 'sector', 'contract'
+      'education', 'degree', 'sector', 'employmentType'
     ];
     const missing = required.filter(field => !hasText(form[field]));
     if (!Number.isInteger(form.experience) || Number(form.experience) < 0 || Number(form.experience) > 60) {
@@ -312,13 +464,8 @@ export class ApplicationController {
     if (hasText(form.phone) && !/^[0-9+(). -]{7,25}$/.test(form.phone.trim())) missing.push('phone');
 
     const birthDate = dateValue(form.birthDate);
-    const passportIssued = dateValue(form.passportIssued);
-    const passportExpires = dateValue(form.passportExpires);
     const now = new Date();
     if (!birthDate || birthDate >= now) missing.push('birthDate');
-    if (!passportIssued || passportIssued > now) missing.push('passportIssued');
-    if (!passportExpires || passportExpires <= now) missing.push('passportExpires');
-    if (passportIssued && passportExpires && passportIssued >= passportExpires) missing.push('passportExpires');
 
     const educationLevels = new Set(['high_school', 'university', 'masters', 'doctorate', 'other', 'Secundaria', 'Universidad', 'Maestría', 'Doctorado']);
     const professionalSectors = new Set([
@@ -335,9 +482,9 @@ export class ApplicationController {
     ]);
     if (hasText(form.education) && !educationLevels.has(form.education)) missing.push('education');
     if (hasText(form.sector) && !professionalSectors.has(form.sector)) missing.push('sector');
-    if (isSignedContract(form.contract) && (!hasText(form.employer) || !hasText(form.jobTitle))) {
-      if (!hasText(form.employer)) missing.push('employer');
-      if (!hasText(form.jobTitle)) missing.push('jobTitle');
+    if (hasText(form.employmentType)
+      && !new Set(['permanent', 'temporary', 'seasonal', 'part_time']).has(form.employmentType)) {
+      missing.push('employmentType');
     }
     if (!form.declaration) missing.push('declaration');
     if (!isSupportedWorkDestination(application.destination)) missing.push('destination');
@@ -355,10 +502,11 @@ export class ApplicationController {
       where: { applicationId: application.id, userId: req.auth!.sub }
     });
     const documentTypes = new Set(documents.map((document) => document.documentType));
-    const missingDocuments = ['passport', 'education'].filter((type) => !documentTypes.has(type));
-    if (isSignedContract(form.contract) && !documentTypes.has('employment_contract')) {
-      missingDocuments.push('employment_contract');
+    const missingDocuments: string[] = [];
+    if (!documentTypes.has('identity_document') && !documentTypes.has('passport')) {
+      missingDocuments.push('identity_document');
     }
+    if (!documentTypes.has('resume')) missingDocuments.push('resume');
     if (missingDocuments.length) {
       return res.status(400).json({ error: 'Upload the required documents before submitting', missingDocuments });
     }

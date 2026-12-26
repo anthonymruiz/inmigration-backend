@@ -2,12 +2,12 @@ import { EntityManager, In } from 'typeorm';
 import { ApplicationStatus, WorkVisaApplication } from '../models/application.entity.js';
 import { User } from '../models/user.entity.js';
 
-const APPLICATIONS_BLOCKING_NEW_ATTEMPTS = [
+const OPEN_APPLICATION_STATUSES = [
   ApplicationStatus.DRAFT,
   ApplicationStatus.PENDING_PAYMENT,
+  ApplicationStatus.PENDING,
   ApplicationStatus.PROCESSED,
-  ApplicationStatus.IN_REVIEW,
-  ApplicationStatus.APPROVED
+  ApplicationStatus.IN_REVIEW
 ];
 
 export const SUPPORTED_WORK_DESTINATIONS = [
@@ -133,20 +133,14 @@ export async function lockApplicant(manager: EntityManager, userId: string): Pro
   return !!user;
 }
 
-export async function findBlockingApplication(
+export async function findOpenApplication(
   manager: EntityManager,
   userId: string,
-  destination: string,
   excludeApplicationId?: string
 ): Promise<WorkVisaApplication | null> {
-  const normalizedDestination = normalizeDestination(destination);
-  if (!normalizedDestination) return null;
-
   const applications = await manager.getRepository(WorkVisaApplication).find({
-    where: { userId, status: In(APPLICATIONS_BLOCKING_NEW_ATTEMPTS) }
+    where: { userId, status: In(OPEN_APPLICATION_STATUSES) },
+    order: { createdAt: 'ASC' }
   });
-  return applications.find(application =>
-    application.id !== excludeApplicationId
-      && normalizeDestination(application.destination) === normalizedDestination
-  ) || null;
+  return applications.find(application => application.id !== excludeApplicationId) || null;
 }

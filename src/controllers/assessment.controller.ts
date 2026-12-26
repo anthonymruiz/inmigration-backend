@@ -59,7 +59,7 @@ function parseAssessment(body: unknown): AssessmentInput | null {
     completed
   };
   if (completed && (!input.destination || !input.region || !input.program || !input.profession
-    || !input.education || input.experience === null || !input.offer || !input.language)) return null;
+    || !input.education || input.experience === null || !input.language)) return null;
   return input;
 }
 
