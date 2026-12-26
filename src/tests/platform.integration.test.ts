@@ -816,6 +816,20 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     assert.equal(accountingSecondPage.response.status, 200);
     assert.equal(accountingSecondPage.body.page, 2);
     assert.ok(accountingSecondPage.body.recentPayments.length > 0);
+    const paidAccounting = await request('/admin/accounting?page=1&status=paid', {
+      headers: { authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(paidAccounting.response.status, 200);
+    assert.ok(paidAccounting.body.recentPayments.every((payment: { status: string }) => payment.status === 'paid'));
+    const mockAccounting = await request('/admin/accounting?page=1&provider=mock', {
+      headers: { authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(mockAccounting.response.status, 200);
+    assert.ok(mockAccounting.body.recentPayments.every((payment: { provider: string }) => payment.provider === 'mock'));
+    const invalidAccountingDates = await request('/admin/accounting?dateFrom=2026-12-31&dateTo=2026-12-01', {
+      headers: { authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(invalidAccountingDates.response.status, 400);
     assert.equal(
       accountingBeforePayments.body.recentPayments.some((payment: { id: string }) =>
         accountingSecondPage.body.recentPayments.some((other: { id: string }) => payment.id === other.id)),

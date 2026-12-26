@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { IsNull, Not } from 'typeorm';
+import { IsNull, Not, SelectQueryBuilder } from 'typeorm';
 import { AppDataSource } from '../config/database.js';
 import { User } from '../models/user.entity.js';
 import { ApplicationStatus, WorkVisaApplication } from '../models/application.entity.js';
@@ -572,7 +572,13 @@ router.patch('/settings/payment', async (req: AuthRequest, res) => {
 
 router.get('/dashboard', async (_req, res) => {
   const repository = AppDataSource.getRepository(WorkVisaApplication);
-  const distribution = (expression: string) => repository.createQueryBuilder('application')
+  const distribution = (expression: string, useSourceAssessment = false) => {
+    const query = repository.createQueryBuilder('application');
+    if (useSourceAssessment) {
+      query.leftJoin(ProfileAssessment, 'assessment',
+        'BINARY assessment.id = BINARY application.sourceAssessmentId AND BINARY assessment.userId = BINARY application.userId');
+    }
+    return query
     .select(expression, 'label')
     .addSelect('COUNT(application.id)', 'value')
     .where('application.userId IS NOT NULL')
@@ -583,6 +589,7 @@ router.get('/dashboard', async (_req, res) => {
     .limit(6)
     .getRawMany<{ label: string; value: string | number }>()
     .then(rows => rows.map(row => ({ label: row.label, value: Number(row.value) })));
+  };
   const monthStart = new Date();
   monthStart.setDate(1);
   monthStart.setHours(0, 0, 0, 0);
@@ -607,9 +614,9 @@ router.get('/dashboard', async (_req, res) => {
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.CANCELLED } }),
     distribution("NULLIF(TRIM(application.destination), '')"),
     distribution("NULLIF(TRIM(application.program), '')"),
-    distribution("NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.sector'))), '')"),
+    distribution("COALESCE(NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.sector'))), ''), NULLIF(TRIM(assessment.profession), ''))", true),
     distribution("NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.nationality'))), '')"),
-    distribution("NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.education'))), '')"),
+    distribution("COALESCE(NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.education'))), ''), NULLIF(TRIM(assessment.education), ''))", true),
     repository.createQueryBuilder('application')
       .select("DATE_FORMAT(application.createdAt, '%Y-%m')", 'month')
       .addSelect('COUNT(application.id)', 'value')
@@ -638,8 +645,42 @@ router.get('/accounting', async (_req, res) => {
   if (!Number.isSafeInteger(page) || page < 1) {
     return res.status(400).json({ error: 'Page must be a positive integer' });
   }
+  const dateFrom = typeof _req.query.dateFrom === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(_req.query.dateFrom)
+    ? _req.query.dateFrom : '';
+  const dateTo = typeof _req.query.dateTo === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(_req.query.dateTo)
+    ? _req.query.dateTo : '';
+  if (dateFrom && dateTo && dateFrom > dateTo) {
+    return res.status(400).json({ error: 'Date from must be before date to' });
+  }
+  const status = typeof _req.query.status === 'string' ? _req.query.status.trim().toLowerCase() : '';
+  const provider = typeof _req.query.provider === 'string' ? _req.query.provider.trim().toLowerCase() : '';
+  const search = typeof _req.query.search === 'string' ? _req.query.search.trim() : '';
+  const allowedStatuses = new Set(['pending', 'paid', 'failed', 'refunded']);
+  const allowedProviders = new Set(['stripe', 'mock']);
+  if (status && status !== 'all' && !allowedStatuses.has(status)) {
+    return res.status(400).json({ error: 'Invalid payment status' });
+  }
+  if (provider && provider !== 'all' && !allowedProviders.has(provider)) {
+    return res.status(400).json({ error: 'Invalid payment provider' });
+  }
+
   const payments = AppDataSource.getRepository(Payment);
-  const totals = await payments.createQueryBuilder('payment')
+  const applyFilters = (query: SelectQueryBuilder<Payment>) => {
+    if (dateFrom) query.andWhere('payment.createdAt >= :dateFrom', { dateFrom: `${dateFrom} 00:00:00` });
+    if (dateTo) query.andWhere('payment.createdAt <= :dateTo', { dateTo: `${dateTo} 23:59:59` });
+    if (status && status !== 'all') query.andWhere('payment.status = :status', { status });
+    if (provider && provider !== 'all') query.andWhere('payment.provider = :provider', { provider });
+    if (search) {
+      query.leftJoin(WorkVisaApplication, 'applicationFilter', 'BINARY applicationFilter.id = BINARY payment.applicationId');
+      query.leftJoin(User, 'userFilter', 'BINARY userFilter.id = BINARY payment.userId');
+      query.andWhere(
+        '(applicationFilter.applicationNumber LIKE :search OR userFilter.username LIKE :search OR userFilter.email LIKE :search OR payment.providerReference LIKE :search)',
+        { search: `%${search}%` }
+      );
+    }
+    return query;
+  };
+  const totalsQuery = applyFilters(payments.createQueryBuilder('payment')
     .select('payment.provider', 'provider')
     .addSelect('payment.currency', 'currency')
     .addSelect(
@@ -660,8 +701,8 @@ router.get('/accounting', async (_req, res) => {
       'failedCount'
     )
     .groupBy('payment.provider')
-    .addGroupBy('payment.currency')
-    .getRawMany();
+    .addGroupBy('payment.currency'));
+  const totals = await totalsQuery.getRawMany();
   const providerTotals = ['stripe', 'mock'].map(provider => {
     const total = totals.find(item => item.provider === provider && item.currency === 'usd');
     const grossAmount = Number(total?.grossAmount || 0);
@@ -677,8 +718,9 @@ router.get('/accounting', async (_req, res) => {
       failedCount: Number(total?.failedCount || 0)
     };
   });
-  const total = await payments.count();
-  const recentPayments = await payments.createQueryBuilder('payment')
+  const filteredPaymentIds = applyFilters(payments.createQueryBuilder('payment').select('payment.id', 'id'));
+  const total = await filteredPaymentIds.getCount();
+  const recentPaymentsQuery = applyFilters(payments.createQueryBuilder('payment')
     .leftJoin(WorkVisaApplication, 'application', 'BINARY application.id = BINARY payment.applicationId')
     .leftJoin(User, 'user', 'BINARY user.id = BINARY payment.userId')
     .select('payment.id', 'id')
@@ -695,7 +737,8 @@ router.get('/accounting', async (_req, res) => {
     .addSelect('user.username', 'username')
     .addSelect('user.email', 'email')
     .orderBy('payment.createdAt', 'DESC')
-    .addOrderBy('payment.id', 'DESC')
+    .addOrderBy('payment.id', 'DESC'));
+  const recentPayments = await recentPaymentsQuery
     .offset((page - 1) * adminAccountingPageSize)
     .limit(adminAccountingPageSize)
     .getRawMany();
