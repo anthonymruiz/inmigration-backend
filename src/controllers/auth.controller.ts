@@ -17,6 +17,28 @@ const authService = new AuthService();
 const otpService = new OtpService();
 
 export class AuthController {
+  async availability(req: Request, res: Response) {
+    const username = typeof req.query.username === 'string' ? req.query.username.trim() : '';
+    const email = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
+    const repository = AppDataSource.getRepository(User);
+    const result: Record<string, unknown> = {};
+    if (username) {
+      const valid = /^[A-Za-z0-9_]{3,30}$/.test(username);
+      result.username = {
+        valid,
+        available: valid ? !(await repository.exist({ where: { username } })) : false
+      };
+    }
+    if (email) {
+      const valid = /^(?!.*\.\.)[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(email);
+      result.email = {
+        valid,
+        available: valid ? !(await repository.exist({ where: { email } })) : false
+      };
+    }
+    return res.json(result);
+  }
+
   async register(req: Request, res: Response) {
     const languagePreference = isSupportedLanguage(req.body.languagePreference) ? req.body.languagePreference : 'en';
     try {

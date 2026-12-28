@@ -687,6 +687,7 @@ router.get('/accounting', async (_req, res) => {
   };
   const totalsQuery = applyFilters(payments.createQueryBuilder('payment')
     .select('payment.provider', 'provider')
+    .addSelect('payment.environment', 'environment')
     .addSelect('payment.currency', 'currency')
     .addSelect(
       `SUM(CASE WHEN payment.status IN ('${PaymentStatus.PAID}', '${PaymentStatus.REFUNDED}') THEN 1 ELSE 0 END)`,
@@ -706,15 +707,16 @@ router.get('/accounting', async (_req, res) => {
       'failedCount'
     )
     .groupBy('payment.provider')
+    .addGroupBy('payment.environment')
     .addGroupBy('payment.currency'));
   const totals = await totalsQuery.getRawMany();
-  const providerTotals = ['stripe', 'mock'].map(provider => {
-    const total = totals.find(item => item.provider === provider && item.currency === 'usd');
+  const providerTotals = totals.map(total => {
     const grossAmount = Number(total?.grossAmount || 0);
     const refundedAmount = Number(total?.refundedAmount || 0);
     return {
-      provider,
-      currency: 'usd',
+      provider: String(total.provider),
+      environment: String(total.environment),
+      currency: String(total.currency),
       paidCount: Number(total?.paidCount || 0),
       grossAmount,
       refundedAmount,
@@ -734,6 +736,8 @@ router.get('/accounting', async (_req, res) => {
     .addSelect('payment.amount', 'amount')
     .addSelect('payment.refundedAmount', 'refundedAmount')
     .addSelect('payment.currency', 'currency')
+    .addSelect('payment.environment', 'environment')
+    .addSelect('payment.reportEmailStatus', 'reportEmailStatus')
     .addSelect('payment.providerReference', 'providerReference')
     .addSelect('payment.createdAt', 'createdAt')
     .addSelect('payment.paidAt', 'paidAt')

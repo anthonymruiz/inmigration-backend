@@ -11,7 +11,7 @@ export class GlobalSettings {
   @Column({ type: 'varchar', length: 3, default: 'usd' })
   currency!: string;
 
-  @Column({ type: 'varchar', length: 100, default: 'Inmigration' })
+  @Column({ type: 'varchar', length: 100, default: 'Work Visa Connect' })
   projectName!: string;
 
   @Column({ type: 'varchar', length: 255, default: '' })

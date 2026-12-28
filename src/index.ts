@@ -22,7 +22,7 @@ async function bootstrap() {
   await seedAdmin();
   await seedGlobalSettings();
   await seedDemoApplications();
-  createApp().listen(ENV.port, () => console.log(`Inmigration API running on port ${ENV.port}`));
+  createApp().listen(ENV.port, () => console.log(`Work Visa Connect API running on port ${ENV.port}`));
   const runExpirationJob = () => {
     void expirePendingPaymentApplications().catch(error => {
       console.error('[APPLICATION EXPIRATION JOB]', error);

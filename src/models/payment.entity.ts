@@ -7,6 +7,9 @@ export enum PaymentStatus {
   REFUNDED = 'refunded'
 }
 
+export type PaymentEnvironment = 'test' | 'live' | 'mock';
+export type PaymentReportEmailStatus = 'pending' | 'sent' | 'failed' | 'not_required';
+
 @Index('IDX_payments_provider_status_paid_at', ['provider', 'status', 'paidAt'])
 @Entity('payments')
 export class Payment {
@@ -21,6 +24,9 @@ export class Payment {
 
   @Column({ type: 'varchar', length: 16, default: 'stripe' })
   provider!: 'stripe' | 'mock';
+
+  @Column({ type: 'varchar', length: 8, default: 'test' })
+  environment!: PaymentEnvironment;
 
   @Column({ type: 'varchar', default: PaymentStatus.PENDING })
   status!: PaymentStatus;
@@ -45,6 +51,12 @@ export class Payment {
 
   @Column({ type: 'datetime', nullable: true })
   paidAt!: Date | null;
+
+  @Column({ type: 'varchar', length: 16, default: 'pending' })
+  reportEmailStatus!: PaymentReportEmailStatus;
+
+  @Column({ type: 'datetime', nullable: true })
+  reportEmailSentAt!: Date | null;
 
   @CreateDateColumn({ type: 'datetime' })
   createdAt!: Date;

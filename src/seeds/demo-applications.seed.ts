@@ -9,10 +9,10 @@ import { ApplicationStatus, WorkVisaApplication } from '../models/application.en
 import { User, UserRole } from '../models/user.entity.js';
 
 const demoApplicants = [
-  { username: 'demo_sofia', email: 'sofia.demo@inmigration.local', status: ApplicationStatus.IN_REVIEW, destination: 'Alemania', program: 'EU Blue Card' },
-  { username: 'demo_andres', email: 'andres.demo@inmigration.local', status: ApplicationStatus.PENDING_PAYMENT, destination: 'Estados Unidos', program: 'EB-2 NIW' },
-  { username: 'demo_camila', email: 'camila.demo@inmigration.local', status: ApplicationStatus.PROCESSED, destination: 'Alemania', program: 'Chancenkarte' },
-  { username: 'demo_valeria', email: 'valeria.demo@inmigration.local', status: ApplicationStatus.APPROVED, destination: 'Países Bajos', program: 'Highly Skilled Migrant' }
+  { username: 'demo_sofia', email: 'sofia.demo@workvisaconnect.local', status: ApplicationStatus.IN_REVIEW, destination: 'Alemania', program: 'EU Blue Card' },
+  { username: 'demo_andres', email: 'andres.demo@workvisaconnect.local', status: ApplicationStatus.PENDING_PAYMENT, destination: 'Estados Unidos', program: 'EB-2 NIW' },
+  { username: 'demo_camila', email: 'camila.demo@workvisaconnect.local', status: ApplicationStatus.PROCESSED, destination: 'Alemania', program: 'Chancenkarte' },
+  { username: 'demo_valeria', email: 'valeria.demo@workvisaconnect.local', status: ApplicationStatus.APPROVED, destination: 'Países Bajos', program: 'Highly Skilled Migrant' }
 ];
 
 export async function seedDemoApplications(): Promise<void> {

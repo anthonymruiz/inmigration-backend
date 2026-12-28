@@ -8,6 +8,8 @@ import { PaymentWebhookEvent } from '../models/payment-webhook-event.entity.js';
 import { GlobalSettings } from '../models/global-settings.entity.js';
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { stripeClient, validateStripeSession } from '../services/stripe-payment.js';
+import { sendPaymentReportEmail } from '../services/payment-report-email.js';
+import { User } from '../models/user.entity.js';
 
 function paymentIntentId(session: Stripe.Checkout.Session): string | null {
   return typeof session.payment_intent === 'string'
@@ -81,6 +83,9 @@ export class PaymentController {
   async checkout(req: AuthRequest, res: Response) {
     try {
       const provider = ENV.paymentMode;
+      const environment = provider === 'mock'
+        ? 'mock'
+        : ENV.stripeEnvironment === 'live' ? 'live' : 'test';
       if (provider === 'stripe' && !ENV.stripeSecretKey) {
         return res.status(503).json({ error: 'Payments are not currently available' });
       }
@@ -113,6 +118,7 @@ export class PaymentController {
             applicationId: application.id,
             userId: req.auth!.sub,
             provider,
+            environment,
             status: PaymentStatus.PENDING
           },
           order: { createdAt: 'DESC' }
@@ -121,6 +127,7 @@ export class PaymentController {
           applicationId: application.id,
           userId: req.auth!.sub,
           provider,
+          environment,
           status: PaymentStatus.PENDING,
           stripeSessionId: null,
           stripePaymentIntentId: null,
@@ -128,6 +135,8 @@ export class PaymentController {
           amount: settings.applicationPriceCents,
           refundedAmount: 0,
           currency: settings.currency,
+          reportEmailStatus: environment === 'live' ? 'pending' : 'not_required',
+          reportEmailSentAt: null,
           paidAt: null
         }));
         return { kind: 'ready' as const, application, payment };
@@ -308,6 +317,7 @@ export class PaymentController {
     }
 
     try {
+      let paidPaymentId: string | null = null;
       const result = await AppDataSource.transaction(async manager => {
         const events = manager.getRepository(PaymentWebhookEvent);
         const storedEvent = await events.findOne({ where: { eventId: event.id } });
@@ -377,6 +387,9 @@ export class PaymentController {
               await payments.save(payment);
             }
           }
+              if (payment.status === PaymentStatus.PAID && payment.environment === 'live') {
+                paidPaymentId = payment.id;
+              }
             }
           }
         } else if (event.type === 'charge.refunded') {
@@ -418,6 +431,13 @@ export class PaymentController {
         );
         return 'processed' as const;
       });
+      if (result !== 'duplicate' && paidPaymentId) {
+        try {
+          await sendPaymentReportEmail(paidPaymentId);
+        } catch (error) {
+          console.error('[PAYMENT REPORT EMAIL DELIVERY]', error instanceof Error ? error.message : error);
+        }
+      }
       return res.json({ received: true, duplicate: result === 'duplicate' });
     } catch (error) {
       if (isDuplicateKeyError(error)) {
@@ -455,22 +475,39 @@ export class PaymentController {
     const currentApplication = await AppDataSource.getRepository(WorkVisaApplication).findOne({
       where: { id: application.id, userId: req.auth!.sub }
     });
-    const currentPayment = await paymentRepository.findOne({
+    let currentPayment = await paymentRepository.findOne({
       where: { applicationId: application.id, userId: req.auth!.sub },
       order: { createdAt: 'DESC' }
     });
+    if (currentPayment?.status === PaymentStatus.PAID && currentPayment.environment === 'live') {
+      await sendPaymentReportEmail(currentPayment.id);
+      currentPayment = await paymentRepository.findOne({
+        where: { applicationId: application.id, userId: req.auth!.sub },
+        order: { createdAt: 'DESC' }
+      });
+    }
     const settings = currentPayment ? null : await AppDataSource.getRepository(GlobalSettings).findOneBy({ id: 'global' });
     if (!currentPayment && !settings) {
       return res.status(503).json({ error: 'Global payment settings have not been initialized' });
     }
+    const reportEmail = currentPayment?.reportEmailStatus === 'sent'
+      ? (await AppDataSource.getRepository(User).findOne({
+        where: { id: req.auth!.sub },
+        select: { email: true }
+      }))?.email ?? null
+      : null;
 
     return res.json({
       applicationNumber: currentApplication!.applicationNumber,
       applicationStatus: currentApplication!.status,
       paymentStatus: currentPayment?.status || PaymentStatus.PENDING,
+      environment: currentPayment?.environment
+        ?? (ENV.paymentMode === 'mock' ? 'mock' : ENV.stripeEnvironment === 'live' ? 'live' : 'test'),
       amount: currentPayment?.amount ?? settings!.applicationPriceCents,
       currency: currentPayment?.currency ?? settings!.currency,
       provider: currentPayment?.provider ?? ENV.paymentMode,
+      reportEmailStatus: currentPayment?.reportEmailStatus ?? 'not_required',
+      reportEmail,
       paidAt: currentPayment?.paidAt ?? null
     });
   }

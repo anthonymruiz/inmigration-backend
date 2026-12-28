@@ -13,11 +13,14 @@ const validSettings = {
 
 test('production configuration accepts valid secrets, SMTP and HTTPS frontend', () => {
   assert.doesNotThrow(() => validateProductionSettings(validSettings));
+  assert.doesNotThrow(() => validateProductionSettings({ ...validSettings, stripeSecretKey: 'rk_live_example' }));
 });
 
 test('production configuration rejects unsafe or missing services', () => {
   assert.throws(() => validateProductionSettings({ ...validSettings, jwtSecret: 'change-this-secret' }), /JWT_SECRET/);
   assert.throws(() => validateProductionSettings({ ...validSettings, stripeSecretKey: '' }), /STRIPE_SECRET_KEY/);
+  assert.throws(() => validateProductionSettings({ ...validSettings, stripeSecretKey: 'sk_test_example' }), /live Stripe/);
+  assert.throws(() => validateProductionSettings({ ...validSettings, stripeSecretKey: 'rk_test_example' }), /live Stripe/);
   assert.throws(() => validateProductionSettings({ ...validSettings, smtpHost: '' }), /SMTP_HOST/);
   assert.throws(() => validateProductionSettings({ ...validSettings, frontendUrl: 'http://app.example.test' }), /HTTPS/);
 });

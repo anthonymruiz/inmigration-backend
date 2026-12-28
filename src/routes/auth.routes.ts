@@ -6,6 +6,7 @@ const router = Router();
 const controller = new AuthController();
 
 router.post('/register', controller.register.bind(controller));
+router.get('/availability', controller.availability.bind(controller));
 router.post('/login', controller.login.bind(controller));
 router.get('/session', authMiddleware, controller.session.bind(controller));
 router.post('/logout', authMiddleware, controller.logout.bind(controller));

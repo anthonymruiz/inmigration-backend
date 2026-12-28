@@ -6,6 +6,8 @@ const paymentExpiryDays = Number(process.env.APPLICATION_PAYMENT_EXPIRY_DAYS || 
 const jwtSecret = process.env.JWT_SECRET || 'development-secret';
 const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:4200').replace(/\/+$/, '');
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY || '';
+const stripeEnvironment = (/^(?:sk|rk)_(test|live)_/.exec(stripeSecretKey)?.[1] || 'unknown') as
+  'test' | 'live' | 'unknown';
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
 const smtpHost = process.env.SMTP_HOST || '';
 const smtpPort = Number(process.env.SMTP_PORT || 587);
@@ -27,6 +29,9 @@ export function validateProductionSettings(settings: {
   }
   if (!settings.stripeSecretKey || !settings.stripeWebhookSecret) {
     throw new Error('Production requires STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET');
+  }
+  if (!/^(?:sk|rk)_live_/.test(settings.stripeSecretKey)) {
+    throw new Error('Production requires a live Stripe secret key (sk_live_ or rk_live_)');
   }
   if (!settings.smtpHost || !settings.smtpFrom) {
     throw new Error('Production requires SMTP_HOST and SMTP_FROM (or SMTP_USER) for account recovery');
@@ -72,6 +77,7 @@ export const ENV = {
   paymentMode,
   paymentExpiryDays,
   stripeSecretKey,
+  stripeEnvironment,
   stripeWebhookSecret,
   frontendUrl,
   smtpHost,
