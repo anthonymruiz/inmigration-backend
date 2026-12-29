@@ -114,7 +114,12 @@ router.get('/users/:id', async (req, res) => {
       order: { updatedAt: 'DESC' }
     })
   ]);
-  return res.json({ ...user, applications, payments, assessments });
+  return res.json({
+    ...user,
+    applications,
+    payments: payments.map(payment => ({ ...payment, provider: 'stripe' })),
+    assessments
+  });
 });
 
 router.patch('/users/:id/role', superAdminMiddleware, async (req: AuthRequest, res) => {
@@ -615,7 +620,9 @@ router.get('/dashboard', async (_req, res) => {
   const [
     total, draft, pending, processed, inReview, approved, rejected, cancelled,
     applicationsByDestination, applicationsByProgram, applicantsByProfession,
-    applicantsByNationality, applicantsByEducation, monthlyRows
+    applicantsByNationality, applicantsByEducation, applicantsByEmploymentType,
+    monthlyRows, experienceRows, paymentStatusRows, monthlyPaymentRows,
+    totalAssessments, completedAssessments
   ] = await Promise.all([
     repository.createQueryBuilder('application').where('application.userId IS NOT NULL').getCount(),
     repository.count({ where: { userId: Not(IsNull()), status: ApplicationStatus.DRAFT } }),
@@ -640,6 +647,7 @@ router.get('/dashboard', async (_req, res) => {
     distribution("COALESCE(NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.sector'))), ''), NULLIF(TRIM(assessment.profession), ''))", true),
     distribution("NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.nationality'))), '')"),
     distribution("COALESCE(NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.education'))), ''), NULLIF(TRIM(assessment.education), ''))", true),
+    distribution("NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.employmentType'))), '')"),
     repository.createQueryBuilder('application')
       .select("DATE_FORMAT(application.createdAt, '%Y-%m')", 'month')
       .addSelect('COUNT(application.id)', 'value')
@@ -647,18 +655,109 @@ router.get('/dashboard', async (_req, res) => {
       .andWhere('application.createdAt >= :monthStart', { monthStart })
       .groupBy('month')
       .orderBy('month', 'ASC')
-      .getRawMany<{ month: string; value: string | number }>()
+      .getRawMany<{ month: string; value: string | number }>(),
+    repository.createQueryBuilder('application')
+      .leftJoin(ProfileAssessment, 'assessment',
+        'BINARY assessment.id = BINARY application.sourceAssessmentId AND BINARY assessment.userId = BINARY application.userId')
+      .select("COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(application.formData, '$.experience')) AS SIGNED), assessment.experience)", 'years')
+      .where('application.userId IS NOT NULL')
+      .getRawMany<{ years: string | number | null }>(),
+    AppDataSource.getRepository(Payment).createQueryBuilder('payment')
+      .select('payment.status', 'status')
+      .addSelect('payment.currency', 'currency')
+      .addSelect('COUNT(payment.id)', 'count')
+      .addSelect('SUM(payment.amount)', 'amount')
+      .addSelect('SUM(payment.refundedAmount)', 'refundedAmount')
+      .groupBy('payment.status')
+      .addGroupBy('payment.currency')
+      .getRawMany<{ status: string; currency: string; count: string | number; amount: string | number; refundedAmount: string | number }>(),
+    AppDataSource.getRepository(Payment).createQueryBuilder('payment')
+      .select("DATE_FORMAT(COALESCE(payment.paidAt, payment.createdAt), '%Y-%m')", 'month')
+      .addSelect('COUNT(payment.id)', 'paidCount')
+      .addSelect('SUM(payment.amount - payment.refundedAmount)', 'netAmount')
+      .where(`payment.status IN ('${PaymentStatus.PAID}', '${PaymentStatus.REFUNDED}')`)
+      .andWhere('COALESCE(payment.paidAt, payment.createdAt) >= :monthStart', { monthStart })
+      .groupBy('month')
+      .orderBy('month', 'ASC')
+      .getRawMany<{ month: string; paidCount: string | number; netAmount: string | number }>(),
+    AppDataSource.getRepository(ProfileAssessment).count(),
+    AppDataSource.getRepository(ProfileAssessment).count({ where: { completed: true } })
   ]);
+
+  const experienceBuckets = [
+    { label: '0-2', value: 0 },
+    { label: '3-5', value: 0 },
+    { label: '6-10', value: 0 },
+    { label: '10+', value: 0 }
+  ];
+  for (const row of experienceRows) {
+    if (row.years === null || row.years === undefined || row.years === '') continue;
+    const years = Number(row.years);
+    if (!Number.isFinite(years) || years < 0) continue;
+    if (years <= 2) experienceBuckets[0].value += 1;
+    else if (years <= 5) experienceBuckets[1].value += 1;
+    else if (years <= 10) experienceBuckets[2].value += 1;
+    else experienceBuckets[3].value += 1;
+  }
+
+  const paymentCounts = { paid: 0, pending: 0, failed: 0, refunded: 0 };
+  const currencyTotalsMap = new Map<string, { currency: string; paidCount: number; grossAmount: number; refundedAmount: number; netAmount: number }>();
+  for (const row of paymentStatusRows) {
+    const count = Number(row.count || 0);
+    const amount = Number(row.amount || 0);
+    const refunded = Number(row.refundedAmount || 0);
+    const currency = String(row.currency || 'usd').toLowerCase();
+    if (row.status === PaymentStatus.PAID) paymentCounts.paid += count;
+    else if (row.status === PaymentStatus.PENDING) paymentCounts.pending += count;
+    else if (row.status === PaymentStatus.FAILED) paymentCounts.failed += count;
+    else if (row.status === PaymentStatus.REFUNDED) paymentCounts.refunded += count;
+
+    if (row.status === PaymentStatus.PAID || row.status === PaymentStatus.REFUNDED) {
+      const existing = currencyTotalsMap.get(currency) || {
+        currency,
+        paidCount: 0,
+        grossAmount: 0,
+        refundedAmount: 0,
+        netAmount: 0
+      };
+      existing.paidCount += count;
+      existing.grossAmount += amount;
+      existing.refundedAmount += refunded;
+      existing.netAmount += amount - refunded;
+      currencyTotalsMap.set(currency, existing);
+    }
+  }
+
   const monthlyCounts = new Map(monthlyRows.map(row => [row.month, Number(row.value)]));
+  const monthlyPayments = new Map(monthlyPaymentRows.map(row => [row.month, {
+    paidCount: Number(row.paidCount || 0),
+    netAmount: Number(row.netAmount || 0)
+  }]));
   const applicationsByMonth = Array.from({ length: 6 }, (_, index) => {
     const date = new Date(monthStart.getFullYear(), monthStart.getMonth() + index, 1);
     const label = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-    return { label, value: monthlyCounts.get(label) || 0 };
+    const payment = monthlyPayments.get(label) || { paidCount: 0, netAmount: 0 };
+    return {
+      label,
+      value: monthlyCounts.get(label) || 0,
+      paidCount: payment.paidCount,
+      revenueCents: payment.netAmount
+    };
   });
   return res.json({
     total, draft, pending, processed, inReview, approved, rejected, cancelled,
     applicationsByDestination, applicationsByProgram, applicantsByProfession,
-    applicantsByNationality, applicantsByEducation, applicationsByMonth
+    applicantsByNationality, applicantsByEducation, applicantsByEmploymentType,
+    applicantsByExperience: experienceBuckets,
+    applicationsByMonth,
+    paymentsSummary: {
+      ...paymentCounts,
+      byCurrency: Array.from(currencyTotalsMap.values())
+    },
+    assessmentsSummary: {
+      total: totalAssessments,
+      completed: completedAssessments
+    }
   });
 });
 
