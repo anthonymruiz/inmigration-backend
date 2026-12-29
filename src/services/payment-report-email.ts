@@ -1,67 +1,59 @@
-import nodemailer from 'nodemailer';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
+import { resolveLocale, translate } from '../langs/i18n.js';
+import type { SupportedLanguage } from '../langs/i18n.js';
 import { WorkVisaApplication } from '../models/application.entity.js';
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { User } from '../models/user.entity.js';
-import { isSupportedLanguage, t } from '../langs/i18n.js';
-import type { SupportedLanguage } from '../langs/i18n.js';
+import { buildPaymentConfirmedEmail } from './email-templates.js';
+import { emailService, isEmailConfigured } from './email.service.js';
+import { portalApplicationsUrl, resolveProjectName } from './notification-email.service.js';
 
 interface PaymentReportEmailInput {
-  language: SupportedLanguage;
+  language?: SupportedLanguage | string | null;
   applicationNumber: string;
   destination: string;
   program: string;
   amount: number;
   currency: string;
   paidAt: Date;
+  recipient?: string;
+  projectName?: string;
 }
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, character => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  })[character]!);
+export function isPaymentReportEligible(payment: Pick<Payment, 'provider' | 'environment' | 'status'>): boolean {
+  return payment.provider === 'stripe'
+    && payment.environment === 'live'
+    && payment.status === PaymentStatus.PAID;
 }
 
 export function buildPaymentReportEmail(input: PaymentReportEmailInput): {
   subject: string;
   text: string;
   html: string;
+  locale: SupportedLanguage;
+  headers: Record<string, string>;
 } {
-  const locale = input.language === 'es' ? 'es-ES'
-    : input.language === 'fr' ? 'fr-FR'
-      : input.language === 'pt' ? 'pt-PT' : 'en-US';
-  const amount = new Intl.NumberFormat(locale, {
-    style: 'currency',
-    currency: input.currency.toUpperCase()
-  }).format(input.amount / 100);
-  const paidAt = new Intl.DateTimeFormat(locale, {
-    dateStyle: 'medium',
-    timeStyle: 'short'
-  }).format(input.paidAt);
-  const fields = [
-    [t(input.language, 'paymentReportApplication'), input.applicationNumber],
-    [t(input.language, 'paymentReportDestination'), input.destination],
-    [t(input.language, 'paymentReportProgram'), input.program],
-    [t(input.language, 'paymentReportAmount'), amount],
-    [t(input.language, 'paymentReportDate'), paidAt]
-  ] as const;
-  const title = t(input.language, 'paymentReportTitle');
-  const intro = t(input.language, 'paymentReportIntro');
-  const nextSteps = t(input.language, 'paymentReportNextSteps');
-  const disclaimer = t(input.language, 'paymentReportDisclaimer');
-  const rows = fields.map(([label, value]) =>
-    `<tr><th style="padding:8px;text-align:left">${escapeHtml(label)}</th><td style="padding:8px">${escapeHtml(value)}</td></tr>`
-  ).join('');
-
+  const locale = resolveLocale(input.language);
+  const projectName = input.projectName?.trim() || 'Work Visa Connect';
+  const rendered = buildPaymentConfirmedEmail({
+    recipient: input.recipient || '',
+    applicationNumber: input.applicationNumber,
+    destination: input.destination,
+    program: input.program,
+    amount: input.amount,
+    currency: input.currency,
+    paidAt: input.paidAt,
+    portalUrl: portalApplicationsUrl(),
+    locale,
+    projectName
+  });
   return {
-    subject: t(input.language, 'paymentReportSubject'),
-    text: `${title}\n\n${intro}\n\n${fields.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\n${nextSteps}\n\n${disclaimer}`,
-    html: `<!doctype html><html lang="${input.language}"><body style="margin:0;background:#f3eee4;font-family:Arial,sans-serif;color:#26332d"><main style="max-width:600px;margin:24px auto;padding:28px;background:#fff;border:1px solid #e4e8e3;border-radius:10px"><p style="color:#a55234;font-weight:bold;letter-spacing:.1em">WORK VISA CONNECT</p><h1 style="color:#173f36">${escapeHtml(title)}</h1><p>${escapeHtml(intro)}</p><table style="width:100%;border-collapse:collapse">${rows}</table><p>${escapeHtml(nextSteps)}</p><p style="color:#68746c;font-size:12px">${escapeHtml(disclaimer)}</p></main></body></html>`
+    subject: rendered.subject,
+    text: rendered.text,
+    html: rendered.html,
+    locale: rendered.locale,
+    headers: rendered.headers
   };
 }
 
@@ -72,12 +64,14 @@ export async function sendPaymentReportEmail(paymentId: string): Promise<'sent' 
       where: { id: paymentId },
       lock: { mode: 'pessimistic_write' }
     });
-    if (
-      !payment
-      || payment.provider !== 'stripe'
-      || payment.environment !== 'live'
-      || payment.status !== PaymentStatus.PAID
-    ) {
+    if (!payment || payment.status !== PaymentStatus.PAID) {
+      return 'not_required';
+    }
+    if (!isPaymentReportEligible(payment)) {
+      if (payment.reportEmailStatus !== 'not_required') {
+        payment.reportEmailStatus = 'not_required';
+        await payments.save(payment);
+      }
       return 'not_required';
     }
     if (payment.reportEmailStatus === 'sent') return 'sent';
@@ -89,37 +83,43 @@ export async function sendPaymentReportEmail(paymentId: string): Promise<'sent' 
       id: payment.applicationId,
       userId: payment.userId
     });
-    if (!ENV.smtpHost || !ENV.smtpFrom || !user?.email || !application || !payment.paidAt) {
+    const adminEmail = (process.env.PAYMENT_ADMIN_EMAIL ?? ENV.paymentAdminEmail).trim();
+    if (!user?.email || !application || !payment.paidAt || !adminEmail || !isEmailConfigured(ENV)) {
       payment.reportEmailStatus = 'failed';
       await payments.save(payment);
       return 'failed';
     }
 
-    const language = isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en';
-    const report = buildPaymentReportEmail({
-      language,
+    const locale = resolveLocale(user.languagePreference);
+    const projectName = await resolveProjectName();
+    const missing = translate('emailNotAvailable', {}, locale);
+    const report = buildPaymentConfirmedEmail({
+      recipient: user.email,
       applicationNumber: application.applicationNumber,
-      destination: application.destination || t(language, 'paymentReportMissingData'),
-      program: application.program || t(language, 'paymentReportMissingData'),
+      destination: application.destination || missing,
+      program: application.program || missing,
       amount: payment.amount,
       currency: payment.currency,
-      paidAt: payment.paidAt
-    });
-    const transporter = nodemailer.createTransport({
-      host: ENV.smtpHost,
-      port: ENV.smtpPort,
-      secure: ENV.smtpPort === 465,
-      auth: ENV.smtpUser ? { user: ENV.smtpUser, pass: ENV.smtpPass } : undefined
+      paidAt: payment.paidAt,
+      portalUrl: portalApplicationsUrl(),
+      locale,
+      projectName,
+      traceId: `payment-${payment.id}`
     });
 
     try {
-      await transporter.sendMail({
-        from: ENV.smtpFrom,
+      const result = await emailService.sendEmail({
         to: user.email,
-        subject: report.subject,
-        text: report.text,
-        html: report.html
+        bcc: adminEmail.toLowerCase() === user.email.toLowerCase() ? undefined : adminEmail,
+        ...report,
+        allowUnconfiguredLogInDev: false
       });
+      if (result.dryRun || result.redirected) {
+        console.error('[PAYMENT REPORT EMAIL] Delivery was not sent to all intended recipients');
+        payment.reportEmailStatus = 'failed';
+        await payments.save(payment);
+        return 'failed';
+      }
     } catch (error) {
       console.error('[PAYMENT REPORT EMAIL]', error instanceof Error ? error.message : error);
       payment.reportEmailStatus = 'failed';

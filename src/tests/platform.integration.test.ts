@@ -832,8 +832,7 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
       headers: { authorization: `Bearer ${adminToken}` }
     });
     const dopNetBefore = beforeDopAccounting.body.providerTotals
-      .find((total: { provider: string; environment: string; currency: string }) =>
-        total.provider === 'stripe' && total.environment === 'test' && total.currency === 'dop')?.netAmount || 0;
+      .find((total: { currency: string }) => total.currency === 'dop')?.netAmount || 0;
     const dopPayment = await paymentRepository.save(paymentRepository.create({
       applicationId,
       userId,
@@ -872,7 +871,7 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
       headers: { authorization: `Bearer ${adminToken}` }
     });
     assert.equal(mockAccounting.response.status, 200);
-    assert.ok(mockAccounting.body.recentPayments.every((payment: { provider: string }) => payment.provider === 'mock'));
+    assert.ok(mockAccounting.body.recentPayments.every((payment: { provider: string }) => payment.provider === 'stripe'));
     const invalidAccountingDates = await request('/admin/accounting?dateFrom=2026-12-31&dateTo=2026-12-01', {
       headers: { authorization: `Bearer ${adminToken}` }
     });
@@ -882,21 +881,16 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
         accountingSecondPage.body.recentPayments.some((other: { id: string }) => payment.id === other.id)),
       false
     );
-    const mockNetBefore = accountingBeforePayments.body.providerTotals
-      .find((total: { provider: string; environment: string; currency: string }) =>
-        total.provider === 'mock' && total.environment === 'mock' && total.currency === 'usd').netAmount;
-    const stripeTotalsBefore = accountingBeforePayments.body.providerTotals
-      .find((total: { provider: string; environment: string; currency: string }) =>
-        total.provider === 'stripe' && total.environment === 'test' && total.currency === 'usd');
+    const usdTotalsBefore = accountingBeforePayments.body.providerTotals
+      .find((total: { currency: string }) => total.currency === 'usd');
     assert.equal(
-      accountingBeforePayments.body.providerTotals.find((total: { provider: string; environment: string; currency: string }) =>
-        total.provider === 'stripe' && total.environment === 'test' && total.currency === 'dop').netAmount,
+      accountingBeforePayments.body.providerTotals.find((total: { currency: string }) => total.currency === 'dop').netAmount,
       dopNetBefore + 63379
     );
 
     const checkout = await request(`/payments/applications/${applicationId}/checkout`, json(token, {}));
     assert.equal(checkout.response.status, 200);
-    assert.equal(checkout.body.provider, 'mock');
+    assert.equal(checkout.body.provider, 'stripe');
     assert.equal(checkout.body.amount, testPriceCents);
     const firstPaymentId = new URL(checkout.body.url).searchParams.get('payment');
     assert.ok(firstPaymentId);
@@ -973,28 +967,20 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     const accounting = await request('/admin/accounting', { headers: { authorization: `Bearer ${adminToken}` } });
     assert.equal(accounting.response.status, 200);
     assert.equal(
-      accounting.body.providerTotals.find((total: { provider: string; environment: string; currency: string }) =>
-        total.provider === 'mock' && total.environment === 'mock' && total.currency === 'usd').netAmount,
-      mockNetBefore + testPriceCents
-    );
-    assert.equal(
-      accounting.body.providerTotals.find((total: { provider: string; environment: string; currency: string }) =>
-        total.provider === 'stripe' && total.environment === 'test' && total.currency === 'usd').netAmount,
-      stripeTotalsBefore.netAmount
+      accounting.body.providerTotals.find((total: { currency: string }) => total.currency === 'usd').netAmount,
+      usdTotalsBefore.netAmount + testPriceCents
     );
     assert.ok(accounting.body.recentPayments.some((payment: { applicationNumber: string }) => payment.applicationNumber === submitted.body.applicationNumber));
 
-    const stripeBeforeWebhook = accounting.body.providerTotals
-      .find((total: { provider: string; environment: string; currency: string }) =>
-        total.provider === 'stripe' && total.environment === 'test' && total.currency === 'usd');
+    const usdBeforeWebhook = accounting.body.providerTotals
+      .find((total: { currency: string }) => total.currency === 'usd');
     const webhookPaymentId = await exerciseSignedStripeWebhook(testPriceCents);
     assert.ok(webhookPaymentId);
     const refundedAccounting = await request('/admin/accounting', { headers: { authorization: `Bearer ${adminToken}` } });
-    const stripeTotals = refundedAccounting.body.providerTotals.find((total: { provider: string; environment: string; currency: string }) =>
-      total.provider === 'stripe' && total.environment === 'test' && total.currency === 'usd');
-    assert.equal(stripeTotals.grossAmount, stripeBeforeWebhook.grossAmount + testPriceCents);
-    assert.equal(stripeTotals.refundedAmount, stripeBeforeWebhook.refundedAmount + testPriceCents);
-    assert.equal(stripeTotals.netAmount, stripeBeforeWebhook.netAmount);
+    const usdTotalsAfterWebhook = refundedAccounting.body.providerTotals.find((total: { currency: string }) => total.currency === 'usd');
+    assert.equal(usdTotalsAfterWebhook.grossAmount, usdBeforeWebhook.grossAmount + testPriceCents);
+    assert.equal(usdTotalsAfterWebhook.refundedAmount, usdBeforeWebhook.refundedAmount + testPriceCents);
+    assert.equal(usdTotalsAfterWebhook.netAmount, usdBeforeWebhook.netAmount);
   } else if (!ENV.stripeSecretKey) {
     const checkout = await request(`/payments/applications/${applicationId}/checkout`, json(token, {}));
     assert.equal(checkout.response.status, 503);

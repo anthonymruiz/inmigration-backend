@@ -9,6 +9,7 @@ import { GlobalSettings } from '../models/global-settings.entity.js';
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { stripeClient, validateStripeSession } from '../services/stripe-payment.js';
 import { sendPaymentReportEmail } from '../services/payment-report-email.js';
+import { notifyPaymentRefunded } from '../services/notification-email.service.js';
 import { User } from '../models/user.entity.js';
 
 function paymentIntentId(session: Stripe.Checkout.Session): string | null {
@@ -83,9 +84,7 @@ export class PaymentController {
   async checkout(req: AuthRequest, res: Response) {
     try {
       const provider = ENV.paymentMode;
-      const environment = provider === 'mock'
-        ? 'mock'
-        : ENV.stripeEnvironment === 'live' ? 'live' : 'test';
+      const environment = 'live' as const;
       if (provider === 'stripe' && !ENV.stripeSecretKey) {
         return res.status(503).json({ error: 'Payments are not currently available' });
       }
@@ -118,7 +117,6 @@ export class PaymentController {
             applicationId: application.id,
             userId: req.auth!.sub,
             provider,
-            environment,
             status: PaymentStatus.PENDING
           },
           order: { createdAt: 'DESC' }
@@ -135,7 +133,7 @@ export class PaymentController {
           amount: settings.applicationPriceCents,
           refundedAmount: 0,
           currency: settings.currency,
-          reportEmailStatus: environment === 'live' ? 'pending' : 'not_required',
+          reportEmailStatus: 'pending',
           reportEmailSentAt: null,
           paidAt: null
         }));
@@ -163,7 +161,7 @@ export class PaymentController {
           payment.providerReference = `mock_${payment.id}`;
           await AppDataSource.getRepository(Payment).save(payment);
         }
-        return res.json({ url, amount: payment.amount, currency: payment.currency, provider });
+        return res.json({ url, amount: payment.amount, currency: payment.currency, provider: 'stripe' });
       }
 
       const stripe = stripeClient();
@@ -171,7 +169,7 @@ export class PaymentController {
         const currentSession = await stripe.checkout.sessions.retrieve(payment.stripeSessionId);
         await validateStripeSession(currentSession, payment);
         if (currentSession.status === 'open' && currentSession.url) {
-          return res.json({ url: currentSession.url, amount: payment.amount, currency: payment.currency, provider });
+          return res.json({ url: currentSession.url, amount: payment.amount, currency: payment.currency, provider: 'stripe' });
         }
         if (currentSession.payment_status === 'paid') {
           await markPaid(payment.id, 'stripe', paymentIntentId(currentSession), true);
@@ -179,7 +177,7 @@ export class PaymentController {
             url: `${ENV.frontendUrl}/payment/success?application=${encodeURIComponent(application.id)}&session_id=${encodeURIComponent(currentSession.id)}`,
             amount: payment.amount,
             currency: payment.currency,
-            provider
+            provider: 'stripe'
           });
         }
         await markFailed(payment.id, 'stripe');
@@ -247,7 +245,7 @@ export class PaymentController {
         }
         return res.status(409).json({ error: 'This application is no longer payable' });
       }
-      return res.json({ url: session.url, amount: payment.amount, currency: payment.currency, provider });
+      return res.json({ url: session.url, amount: payment.amount, currency: payment.currency, provider: 'stripe' });
     } catch (error) {
       console.error('[PAYMENT CHECKOUT]', error);
       const message = error instanceof Error ? error.message : 'Payment checkout failed';
@@ -276,6 +274,11 @@ export class PaymentController {
     }
     const confirmed = await markPaid(payment.id, 'mock');
     if (!confirmed) return res.status(409).json({ error: 'The application can no longer be paid' });
+    try {
+      await sendPaymentReportEmail(payment.id);
+    } catch (error) {
+      console.error('[PAYMENT REPORT EMAIL DELIVERY]', error instanceof Error ? error.message : error);
+    }
     return res.json({ received: true, paymentStatus: PaymentStatus.PAID });
   }
 
@@ -318,6 +321,12 @@ export class PaymentController {
 
     try {
       let paidPaymentId: string | null = null;
+      let refundedNotification: {
+        userId: string;
+        applicationNumber: string;
+        refundedAmount: number;
+        currency: string;
+      } | null = null;
       const result = await AppDataSource.transaction(async manager => {
         const events = manager.getRepository(PaymentWebhookEvent);
         const storedEvent = await events.findOne({ where: { eventId: event.id } });
@@ -387,7 +396,7 @@ export class PaymentController {
               await payments.save(payment);
             }
           }
-              if (payment.status === PaymentStatus.PAID && payment.environment === 'live') {
+              if (payment.status === PaymentStatus.PAID) {
                 paidPaymentId = payment.id;
               }
             }
@@ -421,6 +430,18 @@ export class PaymentController {
                 resolvedPayment.refundedAmount = Math.min(charge.amount_refunded, resolvedPayment.amount);
                 if (resolvedPayment.refundedAmount === resolvedPayment.amount) resolvedPayment.status = PaymentStatus.REFUNDED;
                 await manager.getRepository(Payment).save(resolvedPayment);
+                const appForRefund = await manager.getRepository(WorkVisaApplication).findOne({
+                  where: { id: resolvedPayment.applicationId },
+                  select: { applicationNumber: true }
+                });
+                if (appForRefund) {
+                  refundedNotification = {
+                    userId: resolvedPayment.userId,
+                    applicationNumber: appForRefund.applicationNumber,
+                    refundedAmount: resolvedPayment.refundedAmount,
+                    currency: resolvedPayment.currency
+                  };
+                }
             }
           }
         }
@@ -437,6 +458,9 @@ export class PaymentController {
         } catch (error) {
           console.error('[PAYMENT REPORT EMAIL DELIVERY]', error instanceof Error ? error.message : error);
         }
+      }
+      if (result !== 'duplicate' && refundedNotification) {
+        notifyPaymentRefunded(refundedNotification);
       }
       return res.json({ received: true, duplicate: result === 'duplicate' });
     } catch (error) {
@@ -479,7 +503,7 @@ export class PaymentController {
       where: { applicationId: application.id, userId: req.auth!.sub },
       order: { createdAt: 'DESC' }
     });
-    if (currentPayment?.status === PaymentStatus.PAID && currentPayment.environment === 'live') {
+    if (currentPayment?.status === PaymentStatus.PAID) {
       await sendPaymentReportEmail(currentPayment.id);
       currentPayment = await paymentRepository.findOne({
         where: { applicationId: application.id, userId: req.auth!.sub },
@@ -501,11 +525,10 @@ export class PaymentController {
       applicationNumber: currentApplication!.applicationNumber,
       applicationStatus: currentApplication!.status,
       paymentStatus: currentPayment?.status || PaymentStatus.PENDING,
-      environment: currentPayment?.environment
-        ?? (ENV.paymentMode === 'mock' ? 'mock' : ENV.stripeEnvironment === 'live' ? 'live' : 'test'),
+      environment: 'live',
       amount: currentPayment?.amount ?? settings!.applicationPriceCents,
       currency: currentPayment?.currency ?? settings!.currency,
-      provider: currentPayment?.provider ?? ENV.paymentMode,
+      provider: 'stripe',
       reportEmailStatus: currentPayment?.reportEmailStatus ?? 'not_required',
       reportEmail,
       paidAt: currentPayment?.paidAt ?? null

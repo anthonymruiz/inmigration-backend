@@ -25,7 +25,7 @@ export class Payment {
   @Column({ type: 'varchar', length: 16, default: 'stripe' })
   provider!: 'stripe' | 'mock';
 
-  @Column({ type: 'varchar', length: 8, default: 'test' })
+  @Column({ type: 'varchar', length: 8, default: 'live' })
   environment!: PaymentEnvironment;
 
   @Column({ type: 'varchar', default: PaymentStatus.PENDING })

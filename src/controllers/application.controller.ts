@@ -16,6 +16,7 @@ import { ApplicationRequirement } from '../models/application-requirement.entity
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { ProfileAssessment } from '../models/profile-assessment.entity.js';
 import { stripeClient, validateStripeSession } from '../services/stripe-payment.js';
+import { notifyApplicationSubmitted } from '../services/notification-email.service.js';
 import {
   findOpenApplication,
   isSupportedProgram,
@@ -536,6 +537,15 @@ export class ApplicationController {
     }
     if (result.kind === 'expired') {
       return res.status(409).json({ error: 'The payment deadline has passed for this application' });
+    }
+    if (result.application.userId) {
+      notifyApplicationSubmitted({
+        userId: result.application.userId,
+        applicationNumber: result.application.applicationNumber,
+        destination: result.application.destination,
+        program: result.application.program,
+        paymentExpiresAt: result.application.paymentExpiresAt
+      });
     }
     return res.json(result.application);
   }

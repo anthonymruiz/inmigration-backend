@@ -1,10 +1,12 @@
 import bcrypt from 'bcryptjs';
-import nodemailer from 'nodemailer';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
-import { t } from '../langs/i18n.js';
+import { resolveLocale } from '../langs/i18n.js';
 import type { SupportedLanguage } from '../langs/i18n.js';
 import { EmailOtp } from '../models/otp.entity.js';
+import { buildOtpEmail } from './email-templates.js';
+import { EmailConfigurationError, emailService, isEmailConfigured } from './email.service.js';
+import { resolveProjectName } from './notification-email.service.js';
 
 export class OtpConfigurationError extends Error {}
 export class OtpDeliveryError extends Error {}
@@ -15,15 +17,26 @@ export class OtpRateLimitError extends Error {
 }
 
 export class OtpService {
-  async send(email: string, language: SupportedLanguage = 'en') {
+  async send(email: string, language?: SupportedLanguage | string | null) {
     if (!ENV.otpEnabled) return { enabled: false };
-    const smtpHost = process.env.SMTP_HOST;
-    const from = process.env.SMTP_FROM || process.env.SMTP_USER;
-    if (!smtpHost && ENV.nodeEnv !== 'development') {
+    const locale = resolveLocale(language);
+    const provider = (process.env.EMAIL_PROVIDER ?? ENV.emailProvider).trim().toLowerCase();
+    const smtpHost = (process.env.SMTP_HOST ?? ENV.smtpHost).trim();
+    const from = (
+      process.env.EMAIL_FROM_ADDRESS
+      || process.env.SMTP_FROM
+      || process.env.SMTP_USER
+      || ENV.emailFromAddress
+    ).trim();
+
+    if (provider === 'smtp' && !smtpHost && ENV.nodeEnv !== 'development') {
       throw new OtpConfigurationError('Email verification requires SMTP_HOST outside development');
     }
-    if (smtpHost && !from) {
-      throw new OtpConfigurationError('Email verification requires SMTP_FROM or SMTP_USER');
+    if (provider === 'smtp' && smtpHost && !from) {
+      throw new OtpConfigurationError('Email verification requires EMAIL_FROM_ADDRESS, SMTP_FROM or SMTP_USER');
+    }
+    if (!isEmailConfigured(ENV) && ENV.nodeEnv !== 'development') {
+      throw new OtpConfigurationError('Email verification requires configured email delivery outside development');
     }
 
     const code = String(Math.floor(100000 + Math.random() * 900000));
@@ -44,23 +57,29 @@ export class OtpService {
     });
     await repository.save(otp);
 
-    if (smtpHost) {
-      const transporter = nodemailer.createTransport({
-        host: smtpHost,
-        port: Number(process.env.SMTP_PORT || 587),
-        auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } : undefined
-      });
+    const projectName = await resolveProjectName();
+    const rendered = buildOtpEmail({
+      recipient: email,
+      code,
+      expiryMinutes: ENV.otpExpirationMinutes,
+      locale,
+      projectName,
+      traceId: `otp-${otp.id}`
+    });
+
+    if (isEmailConfigured(ENV) || ENV.emailDryRun) {
       try {
-        await transporter.sendMail({
-          from,
+        await emailService.sendEmail({
           to: email,
-          subject: t(language, 'otpEmailSubject'),
-          text: t(language, 'otpEmailBody').replace('{code}', code)
+          ...rendered
         });
       } catch (error) {
         await repository.delete({ id: otp.id });
+        if (error instanceof EmailConfigurationError) {
+          throw new OtpConfigurationError(error.message);
+        }
         console.error('[OTP] Verification email delivery failed:', error instanceof Error ? error.message : error);
-        throw new OtpDeliveryError('Verification email could not be sent. Check SMTP settings and try again.');
+        throw new OtpDeliveryError('Verification email could not be sent. Check email settings and try again.');
       }
     } else {
       console.log(`[OTP] ${email}: ${code}`);

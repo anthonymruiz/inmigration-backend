@@ -2,6 +2,7 @@ import { LessThanOrEqual } from 'typeorm';
 import { AppDataSource } from '../config/database.js';
 import { ApplicationStatus, WorkVisaApplication } from '../models/application.entity.js';
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
+import { notifyApplicationExpired } from './notification-email.service.js';
 
 export async function expirePendingPaymentApplications(now = new Date()): Promise<number> {
   const candidates = await AppDataSource.getRepository(WorkVisaApplication).find({
@@ -22,8 +23,8 @@ export async function expirePendingPaymentApplications(now = new Date()): Promis
   return expiredCount;
 }
 
-export function expirePendingPaymentApplication(applicationId: string, now = new Date()): Promise<boolean> {
-  return AppDataSource.transaction(async manager => {
+export async function expirePendingPaymentApplication(applicationId: string, now = new Date()): Promise<boolean> {
+  const result = await AppDataSource.transaction(async manager => {
     const payments = await manager.getRepository(Payment).find({
       where: { applicationId },
       order: { id: 'ASC' },
@@ -40,7 +41,7 @@ export function expirePendingPaymentApplication(applicationId: string, now = new
       || !application.paymentExpiresAt
       || application.paymentExpiresAt > now
     ) {
-      return false;
+      return null;
     }
 
     if (payments.some(payment =>
@@ -48,7 +49,7 @@ export function expirePendingPaymentApplication(applicationId: string, now = new
     )) {
       application.status = ApplicationStatus.PENDING;
       await applications.save(application);
-      return false;
+      return null;
     }
 
     for (const payment of payments) {
@@ -59,6 +60,21 @@ export function expirePendingPaymentApplication(applicationId: string, now = new
     }
     application.status = ApplicationStatus.CANCELLED;
     await applications.save(application);
-    return true;
+    return {
+      userId: application.userId,
+      applicationNumber: application.applicationNumber,
+      destination: application.destination,
+      program: application.program
+    };
   });
+  if (!result) return false;
+  if (result.userId) {
+    notifyApplicationExpired({
+      userId: result.userId,
+      applicationNumber: result.applicationNumber,
+      destination: result.destination,
+      program: result.program
+    });
+  }
+  return true;
 }

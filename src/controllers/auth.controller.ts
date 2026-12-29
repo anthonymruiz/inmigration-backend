@@ -1,17 +1,22 @@
 import { Request, Response } from 'express';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
-import { isSupportedLanguage, t } from '../langs/i18n.js';
+import { localeFromRequest, resolveLocale, isSupportedLanguage, t } from '../langs/i18n.js';
 import { User } from '../models/user.entity.js';
 import { AuthService } from '../services/auth.service.js';
 import { OtpConfigurationError, OtpDeliveryError, OtpRateLimitError, OtpService } from '../services/otp.service.js';
 import { AuthRequest } from '../middlewares/auth.middleware.js';
 import { createHash, randomBytes } from 'node:crypto';
 import bcrypt from 'bcryptjs';
-import nodemailer from 'nodemailer';
 import { IsNull } from 'typeorm';
 import { PasswordResetToken } from '../models/password-reset-token.entity.js';
 import { validatePassword } from '../services/password-validation.js';
+import { isEmailConfigured } from '../services/email.service.js';
+import {
+  notifyPasswordChanged,
+  notifyWelcomeEmail,
+  sendPasswordResetEmail
+} from '../services/notification-email.service.js';
 
 const authService = new AuthService();
 const otpService = new OtpService();
@@ -47,13 +52,16 @@ export class AuthController {
       const user = await authService.register(email, username, password, languagePreference);
       try {
         if (ENV.otpEnabled) {
-          await otpService.send(user.email, isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en');
+          await otpService.send(user.email, resolveLocale(user.languagePreference));
         }
       } catch (error) {
         await AppDataSource.getRepository(User).delete({ id: user.id });
         throw error;
       }
       const otpRequired = ENV.otpEnabled;
+      if (!otpRequired) {
+        notifyWelcomeEmail(user);
+      }
       return res.status(201).json({
         message: t(languagePreference, 'registered'),
         ...(!otpRequired ? { token: authService.generateToken(user) } : {}),
@@ -80,7 +88,8 @@ export class AuthController {
         user: authService.getPublicUser(user)
       });
     } catch (error: any) {
-      return res.status(401).json({ error: t(req.headers['accept-language'] as string, 'invalidCredentials') });
+      const requestLocale = resolveLocale(localeFromRequest(req), req.headers['accept-language'] as string);
+      return res.status(401).json({ error: t(requestLocale, 'invalidCredentials') });
     }
   }
 
@@ -103,21 +112,22 @@ export class AuthController {
   }
 
   async sendOtp(req: Request, res: Response) {
-    if (!ENV.otpEnabled) return res.json({ enabled: false, message: 'OTP verification is disabled' });
+    const requestLocale = resolveLocale(req.body?.language, localeFromRequest(req));
+    if (!ENV.otpEnabled) return res.json({ enabled: false, message: t(requestLocale, 'otpDisabled') });
     if (typeof req.body.email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(req.body.email)) {
       return res.status(400).json({ error: 'A valid email address is required' });
     }
     const user = await AppDataSource.getRepository(User).findOne({ where: { email: req.body.email.toLowerCase() } });
     if (!user || user.emailVerified) {
-      return res.json({ enabled: true, message: t(req.body.language || 'en', 'otpSent') });
+      return res.json({ enabled: true, message: t(requestLocale, 'otpSent') });
     }
+    const userLocale = resolveLocale(user.languagePreference);
     try {
-      await otpService.send(user.email, isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en');
+      await otpService.send(user.email, userLocale);
     } catch (error) {
       if (error instanceof OtpRateLimitError) {
-        const language = isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en';
         return res.status(429).json({
-          error: t(language, 'otpRateLimit').replace('{seconds}', String(error.retryAfterSeconds)),
+          error: t(userLocale, 'otpRateLimit').replace('{seconds}', String(error.retryAfterSeconds)),
           retryAfterSeconds: error.retryAfterSeconds
         });
       }
@@ -126,11 +136,12 @@ export class AuthController {
       }
       throw error;
     }
-    return res.json({ enabled: true, message: t(req.body.language || 'en', 'otpSent') });
+    return res.json({ enabled: true, message: t(userLocale, 'otpSent') });
   }
 
   async verifyOtp(req: Request, res: Response) {
-    if (!ENV.otpEnabled) return res.json({ enabled: false, verified: true, message: 'OTP verification is disabled' });
+    const requestLocale = resolveLocale(req.body?.language, localeFromRequest(req));
+    if (!ENV.otpEnabled) return res.json({ enabled: false, verified: true, message: t(requestLocale, 'otpDisabled') });
     if (typeof req.body.email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(req.body.email)
       || typeof req.body.code !== 'string' || !/^\d{6}$/.test(req.body.code)) {
       return res.status(400).json({ error: 'A valid email and six-digit verification code are required' });
@@ -142,6 +153,7 @@ export class AuthController {
     if (!verified) return res.status(400).json({ error: 'Invalid or expired code' });
     user.emailVerified = true;
     await userRepository.save(user);
+    notifyWelcomeEmail(user);
     return res.json({ enabled: true, verified: true });
   }
 
@@ -185,23 +197,16 @@ export class AuthController {
     }));
     const resetUrl = `${ENV.frontendUrl}/auth/reset-password#${token}`;
     try {
-      if (ENV.smtpHost) {
-        const transporter = nodemailer.createTransport({
-          host: ENV.smtpHost,
-          port: ENV.smtpPort,
-          auth: ENV.smtpUser ? { user: ENV.smtpUser, pass: ENV.smtpPass } : undefined
-        });
-        const language = isSupportedLanguage(user.languagePreference) ? user.languagePreference : 'en';
-        await transporter.sendMail({
-          from: ENV.smtpFrom,
-          to: user.email,
-          subject: t(language, 'passwordResetEmailSubject'),
-          text: t(language, 'passwordResetEmailBody').replace('{url}', resetUrl)
+      if (isEmailConfigured(ENV) || ENV.emailDryRun) {
+        await sendPasswordResetEmail({
+          email: user.email,
+          resetUrl,
+          languagePreference: user.languagePreference
         });
       } else if (ENV.nodeEnv === 'development') {
         console.log(`[PASSWORD RESET] ${user.email}: ${resetUrl}`);
       } else {
-        throw new Error('Password recovery requires SMTP configuration');
+        throw new Error('Password recovery requires email configuration');
       }
     } catch (error) {
       await tokenRepository.delete({ id: resetToken.id });
@@ -237,9 +242,10 @@ export class AuthController {
       user.tokenVersion += 1;
       await manager.getRepository(User).save(user);
       await resetRepository.update({ userId: user.id, usedAt: IsNull() }, { usedAt: new Date() });
-      return 'updated' as const;
+      return { kind: 'updated' as const, email: user.email, languagePreference: user.languagePreference };
     });
     if (result === 'invalid') return res.status(400).json({ error: 'Invalid or expired reset link' });
-    return res.json({ message: t(req.body?.language, 'passwordResetSuccess') });
+    notifyPasswordChanged({ email: result.email, languagePreference: result.languagePreference });
+    return res.json({ message: t(req.body?.language || result.languagePreference, 'passwordResetSuccess') });
   }
 }

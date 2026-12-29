@@ -13,6 +13,10 @@ import { ApplicationAuditEvent } from '../models/application-audit-event.entity.
 import { ApplicationNote } from '../models/application-note.entity.js';
 import { ProfileAssessment } from '../models/profile-assessment.entity.js';
 import { recordAudit } from '../services/audit.service.js';
+import {
+  notifyAccountAccessChanged,
+  notifyApplicationStatusChanged
+} from '../services/notification-email.service.js';
 
 const router = Router();
 const adminApplicationPageSize = 10;
@@ -175,6 +179,13 @@ router.patch('/users/:id/access', superAdminMiddleware, async (req: AuthRequest,
   });
   if (result.kind === 'not-found') return res.status(404).json({ error: 'User not found' });
   if (result.kind === 'protected') return res.status(409).json({ error: 'Administrator accounts cannot be blocked here' });
+  if (result.kind === 'updated') {
+    notifyAccountAccessChanged({
+      email: result.user.email,
+      languagePreference: result.user.languagePreference,
+      blocked: result.user.accessBlocked
+    });
+  }
   const { password, ...user } = result.user;
   return res.json(user);
 });
@@ -380,11 +391,18 @@ router.patch('/applications/:id/status', async (req: AuthRequest, res) => {
         visibleToApplicant: true
       });
     }
-    return { kind: 'updated' as const, application: saved };
+    return { kind: 'updated' as const, application: saved, statusChanged: previousStatus !== saved.status };
   });
   if (result.kind === 'not-found') return res.status(404).json({ error: 'Application not found' });
   if (result.kind === 'awaiting-payment') {
     return res.status(409).json({ error: 'The application must be paid before administrative review' });
+  }
+  if (result.statusChanged && result.application.userId) {
+    notifyApplicationStatusChanged({
+      userId: result.application.userId,
+      applicationNumber: result.application.applicationNumber,
+      status: result.application.status
+    });
   }
   return res.json(result.application);
 });
@@ -674,7 +692,6 @@ router.get('/accounting', async (_req, res) => {
     if (dateFrom) query.andWhere('payment.createdAt >= :dateFrom', { dateFrom: `${dateFrom} 00:00:00` });
     if (dateTo) query.andWhere('payment.createdAt <= :dateTo', { dateTo: `${dateTo} 23:59:59` });
     if (status && status !== 'all') query.andWhere('payment.status = :status', { status });
-    if (provider && provider !== 'all') query.andWhere('payment.provider = :provider', { provider });
     if (search) {
       query.leftJoin(WorkVisaApplication, 'applicationFilter', 'BINARY applicationFilter.id = BINARY payment.applicationId');
       query.leftJoin(User, 'userFilter', 'BINARY userFilter.id = BINARY payment.userId');
@@ -686,9 +703,7 @@ router.get('/accounting', async (_req, res) => {
     return query;
   };
   const totalsQuery = applyFilters(payments.createQueryBuilder('payment')
-    .select('payment.provider', 'provider')
-    .addSelect('payment.environment', 'environment')
-    .addSelect('payment.currency', 'currency')
+    .select('payment.currency', 'currency')
     .addSelect(
       `SUM(CASE WHEN payment.status IN ('${PaymentStatus.PAID}', '${PaymentStatus.REFUNDED}') THEN 1 ELSE 0 END)`,
       'paidCount'
@@ -706,16 +721,14 @@ router.get('/accounting', async (_req, res) => {
       `SUM(CASE WHEN payment.status = '${PaymentStatus.FAILED}' THEN 1 ELSE 0 END)`,
       'failedCount'
     )
-    .groupBy('payment.provider')
-    .addGroupBy('payment.environment')
-    .addGroupBy('payment.currency'));
+    .groupBy('payment.currency'));
   const totals = await totalsQuery.getRawMany();
   const providerTotals = totals.map(total => {
     const grossAmount = Number(total?.grossAmount || 0);
     const refundedAmount = Number(total?.refundedAmount || 0);
     return {
-      provider: String(total.provider),
-      environment: String(total.environment),
+      provider: 'stripe',
+      environment: 'live',
       currency: String(total.currency),
       paidCount: Number(total?.paidCount || 0),
       grossAmount,
@@ -747,10 +760,15 @@ router.get('/accounting', async (_req, res) => {
     .addSelect('user.email', 'email')
     .orderBy('payment.createdAt', 'DESC')
     .addOrderBy('payment.id', 'DESC'));
-  const recentPayments = await recentPaymentsQuery
+  const recentPaymentsRows = await recentPaymentsQuery
     .offset((page - 1) * adminAccountingPageSize)
     .limit(adminAccountingPageSize)
     .getRawMany();
+  const recentPayments = recentPaymentsRows.map(payment => ({
+    ...payment,
+    provider: 'stripe',
+    environment: 'live'
+  }));
   return res.json({
     providerTotals,
     recentPayments,

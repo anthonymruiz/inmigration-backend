@@ -7,6 +7,11 @@ import { WorkVisaApplication } from '../models/application.entity.js';
 import { ApplicationAuditEvent } from '../models/application-audit-event.entity.js';
 import { ApplicationRequirement } from '../models/application-requirement.entity.js';
 import { recordAudit } from '../services/audit.service.js';
+import {
+  notifyAppointmentScheduled,
+  notifyNewCaseMessage,
+  notifyRequirementAdded
+} from '../services/notification-email.service.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -33,11 +38,19 @@ router.get('/:applicationId/messages', async (req: AuthRequest, res) => {
 
 router.post('/:applicationId/messages', async (req: AuthRequest, res) => {
   const applicationId = String(req.params.applicationId);
-  if (!await canAccess(applicationId, req)) return res.status(404).json({ error: 'Application not found' });
+  const application = await canAccess(applicationId, req);
+  if (!application) return res.status(404).json({ error: 'Application not found' });
   const message = typeof req.body.message === 'string' ? req.body.message.trim() : '';
   if (!message || message.length > 5000) return res.status(400).json({ error: 'Message must contain 1 to 5000 characters' });
   const repository = AppDataSource.getRepository(ApplicationMessage);
   const saved = await repository.save(repository.create({ applicationId, senderId: req.auth!.sub, message }));
+  if (['admin', 'superadmin'].includes(req.auth!.role) && application.userId) {
+    notifyNewCaseMessage({
+      userId: application.userId,
+      applicationNumber: application.applicationNumber,
+      message
+    });
+  }
   return res.status(201).json(saved);
 });
 
@@ -87,9 +100,23 @@ router.post('/:applicationId/appointments', adminMiddleware, async (req: AuthReq
       details: { scheduledAt: saved.scheduledAt.toISOString(), replaced: existing.length > 0 },
       visibleToApplicant: true
     });
-    return { appointment: saved, replaced: existing.length > 0 };
+    return {
+      appointment: saved,
+      replaced: existing.length > 0,
+      userId: application.userId,
+      applicationNumber: application.applicationNumber
+    };
   });
   if (!result) return res.status(404).json({ error: 'Application not found' });
+  if (result.userId) {
+    notifyAppointmentScheduled({
+      userId: result.userId,
+      applicationNumber: result.applicationNumber,
+      scheduledAt: result.appointment.scheduledAt,
+      notes: result.appointment.notes,
+      rescheduled: result.replaced
+    });
+  }
   return res.status(result.replaced ? 200 : 201).json(result.appointment);
 });
 
@@ -105,7 +132,8 @@ router.get('/:applicationId/requirements', async (req: AuthRequest, res) => {
 
 router.post('/:applicationId/requirements', adminMiddleware, async (req: AuthRequest, res) => {
   const applicationId = String(req.params.applicationId);
-  if (!await canAccess(applicationId, req)) return res.status(404).json({ error: 'Application not found' });
+  const application = await canAccess(applicationId, req);
+  if (!application) return res.status(404).json({ error: 'Application not found' });
   const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
   const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
   if (!title || title.length > 150 || description.length > 2000) {
@@ -132,6 +160,14 @@ router.post('/:applicationId/requirements', adminMiddleware, async (req: AuthReq
     });
     return saved;
   });
+  if (application.userId) {
+    notifyRequirementAdded({
+      userId: application.userId,
+      applicationNumber: application.applicationNumber,
+      title: requirement.title,
+      description: requirement.description
+    });
+  }
   return res.status(201).json(requirement);
 });
 
