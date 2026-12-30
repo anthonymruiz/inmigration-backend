@@ -2,14 +2,18 @@ import 'dotenv/config';
 
 const EMAIL_ADDRESS_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const nodeEnv = process.env.NODE_ENV || 'development';
-const configuredPaymentMode = process.env.PAYMENT_MODE || (nodeEnv === 'production' ? 'stripe' : 'mock');
+const configuredPaymentMode = process.env.PAYMENT_MODE || (nodeEnv === 'production' ? 'azul' : 'mock');
 const paymentExpiryDays = Number(process.env.APPLICATION_PAYMENT_EXPIRY_DAYS || 14);
 const jwtSecret = process.env.JWT_SECRET || 'development-secret';
 const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:4200').replace(/\/+$/, '');
-const stripeSecretKey = process.env.STRIPE_SECRET_KEY || '';
-const stripeEnvironment = (/^(?:sk|rk)_(test|live)_/.exec(stripeSecretKey)?.[1] || 'unknown') as
-  'test' | 'live' | 'unknown';
-const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET || '';
+const azulEnvironmentValue = (process.env.AZUL_ENVIRONMENT || (nodeEnv === 'production' ? 'live' : 'test')).trim().toLowerCase();
+const azulMerchantId = (process.env.AZUL_MERCHANT_ID || '').trim();
+const azulMerchantName = (process.env.AZUL_MERCHANT_NAME || '').trim();
+const azulMerchantType = (process.env.AZUL_MERCHANT_TYPE || '').trim();
+const azulAuthKey = process.env.AZUL_AUTH_KEY || '';
+const azulCurrencyCode = (process.env.AZUL_CURRENCY_CODE || '').trim();
+const azulApplicationCurrency = (process.env.AZUL_APPLICATION_CURRENCY || '').trim().toLowerCase();
+const publicApiUrl = (process.env.PUBLIC_API_URL || '').replace(/\/+$/, '');
 const emailProviderValue = (process.env.EMAIL_PROVIDER || 'smtp').trim().toLowerCase();
 const smtpHost = (process.env.SMTP_HOST || '').trim();
 const smtpPort = Number(process.env.SMTP_PORT || 587);
@@ -35,8 +39,15 @@ export type EmailProvider = 'smtp' | 'graph' | 'log';
 
 export interface ProductionSettingsInput {
   jwtSecret: string;
-  stripeSecretKey: string;
-  stripeWebhookSecret: string;
+  paymentMode: string;
+  azulEnvironment: string;
+  azulMerchantId: string;
+  azulMerchantName: string;
+  azulMerchantType: string;
+  azulAuthKey: string;
+  azulCurrencyCode: string;
+  azulApplicationCurrency: string;
+  publicApiUrl: string;
   emailProvider?: string;
   emailDryRun?: boolean;
   smtpHost: string;
@@ -53,17 +64,29 @@ export function validateProductionSettings(settings: ProductionSettingsInput): v
   if (settings.jwtSecret.length < 32 || ['development-secret', 'change-this-secret'].includes(settings.jwtSecret)) {
     throw new Error('Production requires a unique JWT_SECRET with at least 32 characters');
   }
-  if (!settings.stripeSecretKey || !settings.stripeWebhookSecret) {
-    throw new Error('Production requires STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET');
+  if (settings.paymentMode !== 'azul') {
+    throw new Error('Production requires PAYMENT_MODE=azul');
+  }
+  if (settings.azulEnvironment !== 'live') {
+    throw new Error('Production requires AZUL_ENVIRONMENT=live');
+  }
+  if (!settings.azulMerchantId || !settings.azulMerchantName || !settings.azulMerchantType || !settings.azulAuthKey) {
+    throw new Error('Production requires AZUL_MERCHANT_ID, AZUL_MERCHANT_NAME, AZUL_MERCHANT_TYPE and AZUL_AUTH_KEY');
+  }
+  if (!settings.azulCurrencyCode || !/^[a-zA-Z$]{1,8}$/.test(settings.azulCurrencyCode)) {
+    throw new Error('Production requires AZUL_CURRENCY_CODE assigned by AZUL');
+  }
+  if (!/^[a-z]{3}$/.test(settings.azulApplicationCurrency)) {
+    throw new Error('Production requires AZUL_APPLICATION_CURRENCY to match the merchant settlement currency');
+  }
+  if (!settings.publicApiUrl.startsWith('https://')) {
+    throw new Error('Production PUBLIC_API_URL must use HTTPS');
   }
   if (!EMAIL_ADDRESS_REGEX.test(settings.paymentAdminEmail.trim())) {
     throw new Error('Production requires a valid PAYMENT_ADMIN_EMAIL for payment notifications');
   }
   if (settings.mailFakeToAddress?.trim()) {
     throw new Error('Production cannot use MAIL_FAKE_TO_ADDRESS');
-  }
-  if (!/^(?:sk|rk)_live_/.test(settings.stripeSecretKey)) {
-    throw new Error('Production requires a live Stripe secret key (sk_live_ or rk_live_)');
   }
   const provider = (settings.emailProvider || 'smtp').trim().toLowerCase();
   if (settings.emailDryRun) {
@@ -87,14 +110,17 @@ export function validateProductionSettings(settings: ProductionSettingsInput): v
   }
 }
 
-if (configuredPaymentMode !== 'mock' && configuredPaymentMode !== 'stripe') {
-  throw new Error('PAYMENT_MODE must be either "mock" or "stripe"');
+if (azulEnvironmentValue !== 'test' && azulEnvironmentValue !== 'live') {
+  throw new Error('AZUL_ENVIRONMENT must be either "test" or "live"');
+}
+if (configuredPaymentMode !== 'mock' && configuredPaymentMode !== 'azul') {
+  throw new Error('PAYMENT_MODE must be either "mock" or "azul"');
 }
 if (!Number.isInteger(paymentExpiryDays) || paymentExpiryDays < 1 || paymentExpiryDays > 365) {
   throw new Error('APPLICATION_PAYMENT_EXPIRY_DAYS must be an integer between 1 and 365');
 }
-if (nodeEnv === 'production' && configuredPaymentMode === 'mock') {
-  throw new Error('Mock payments are not allowed in production');
+if (nodeEnv === 'production' && configuredPaymentMode !== 'azul') {
+  throw new Error('Production payments must use AZUL');
 }
 if (emailProviderValue !== 'smtp' && emailProviderValue !== 'graph' && emailProviderValue !== 'log') {
   throw new Error('EMAIL_PROVIDER must be "smtp", "graph", or "log"');
@@ -121,12 +147,20 @@ const emailProvider: EmailProvider = emailProviderValue === 'graph'
   ? 'graph'
   : emailProviderValue === 'log' ? 'log' : 'smtp';
 const emailDryRun = emailDryRunValue === 'true';
+const paymentMode: 'mock' | 'azul' = configuredPaymentMode === 'mock' ? 'mock' : 'azul';
 
 if (nodeEnv === 'production') {
   validateProductionSettings({
     jwtSecret,
-    stripeSecretKey,
-    stripeWebhookSecret,
+    paymentMode,
+    azulEnvironment: azulEnvironmentValue,
+    azulMerchantId,
+    azulMerchantName,
+    azulMerchantType,
+    azulAuthKey,
+    azulCurrencyCode,
+    azulApplicationCurrency,
+    publicApiUrl,
     emailProvider,
     emailDryRun,
     smtpHost,
@@ -139,8 +173,6 @@ if (nodeEnv === 'production') {
     frontendUrl
   });
 }
-const paymentMode: 'mock' | 'stripe' = configuredPaymentMode === 'mock' ? 'mock' : 'stripe';
-
 export const ENV = {
   nodeEnv,
   port: Number(process.env.PORT || 3000),
@@ -156,9 +188,14 @@ export const ENV = {
   otpExpirationMinutes: Number(process.env.OTP_EXPIRATION_MINUTES || 10),
   paymentMode,
   paymentExpiryDays,
-  stripeSecretKey,
-  stripeEnvironment,
-  stripeWebhookSecret,
+  azulEnvironment: azulEnvironmentValue as 'test' | 'live',
+  azulMerchantId,
+  azulMerchantName,
+  azulMerchantType,
+  azulAuthKey,
+  azulCurrencyCode,
+  azulApplicationCurrency,
+  publicApiUrl,
   frontendUrl,
   emailProvider,
   emailDryRun,

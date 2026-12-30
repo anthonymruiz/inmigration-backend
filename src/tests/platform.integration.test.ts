@@ -14,7 +14,6 @@ import { ApplicationStatus, WorkVisaApplication } from '../models/application.en
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { GlobalSettings } from '../models/global-settings.entity.js';
 import { GlobalSettingsChange } from '../models/global-settings-change.entity.js';
-import { PaymentWebhookEvent } from '../models/payment-webhook-event.entity.js';
 import { User, UserRole } from '../models/user.entity.js';
 import { ProfileAssessment } from '../models/profile-assessment.entity.js';
 import { ApplicationAuditEvent } from '../models/application-audit-event.entity.js';
@@ -22,7 +21,6 @@ import { ApplicationNote } from '../models/application-note.entity.js';
 import { ApplicationRequirement } from '../models/application-requirement.entity.js';
 import { PasswordResetToken } from '../models/password-reset-token.entity.js';
 import { AuthService } from '../services/auth.service.js';
-import Stripe from 'stripe';
 import jwt from 'jsonwebtoken';
 import { seedAdmin, seedGlobalSettings } from '../scripts/seed.js';
 import { seedDemoApplications } from '../seeds/demo-applications.seed.js';
@@ -48,7 +46,6 @@ let adminToken: string;
 let originalGlobalPriceCents: number | undefined;
 let originalSiteSettings: { projectName: string; address: string; phone: string } | undefined;
 const globalSettingsChangeIds: string[] = [];
-const webhookEventIds: string[] = [];
 
 async function request(path: string, init: RequestInit = {}) {
   const response = await fetch(`${api}${path}`, init);
@@ -56,101 +53,6 @@ async function request(path: string, init: RequestInit = {}) {
   let body: any;
   try { body = JSON.parse(text); } catch { body = text; }
   return { response, body };
-}
-
-async function exerciseSignedStripeWebhook(amount: number): Promise<string> {
-  const payments = AppDataSource.getRepository(Payment);
-  const payment = await payments.save(payments.create({
-    applicationId,
-    userId,
-    provider: 'stripe',
-    environment: 'test',
-    status: PaymentStatus.PENDING,
-    stripeSessionId: `cs_test_${testId}`,
-    stripePaymentIntentId: null,
-    providerReference: `cs_test_${testId}`,
-    amount,
-    refundedAmount: 0,
-    currency: 'usd',
-    reportEmailStatus: 'not_required',
-    reportEmailSentAt: null,
-    paidAt: null
-  }));
-  const eventId = `evt_test_${testId}`;
-  const webhookSecret = 'whsec_integration_test_secret';
-  const previousMode = ENV.paymentMode;
-  const previousSecretKey = ENV.stripeSecretKey;
-  const previousWebhookSecret = ENV.stripeWebhookSecret;
-  ENV.paymentMode = 'stripe';
-  ENV.stripeSecretKey = 'sk_test_webhook_signature_verification';
-  ENV.stripeWebhookSecret = webhookSecret;
-
-  try {
-    const sessionObject = {
-      id: payment.stripeSessionId,
-      object: 'checkout.session',
-      amount_total: amount,
-      currency: 'usd',
-      metadata: { paymentId: payment.id, applicationId, userId },
-      payment_status: 'paid',
-      payment_intent: `pi_test_${testId}`
-    };
-    const stripe = new Stripe(ENV.stripeSecretKey);
-    const sendEvent = async (id: string, type: string, object: Record<string, unknown>, signatureOverride?: string) => {
-      const payload = JSON.stringify({
-        id,
-        object: 'event',
-        api_version: '2025-05-28.basil',
-        created: Math.floor(Date.now() / 1000),
-        data: { object },
-        livemode: false,
-        pending_webhooks: 1,
-        request: { id: null, idempotency_key: null },
-        type
-      });
-      const signature = signatureOverride || stripe.webhooks.generateTestHeaderString({ payload, secret: webhookSecret });
-      return request('/payments/webhook', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'stripe-signature': signature },
-        body: payload
-      });
-    };
-    const invalidSignature = await sendEvent(eventId, 'checkout.session.completed', sessionObject, 'invalid');
-    assert.equal(invalidSignature.response.status, 400);
-    const firstDelivery = await sendEvent(eventId, 'checkout.session.completed', sessionObject);
-    assert.equal(firstDelivery.response.status, 200);
-    assert.equal(firstDelivery.body.duplicate, false);
-    const retry = await sendEvent(eventId, 'checkout.session.completed', sessionObject);
-    assert.equal(retry.response.status, 200);
-    assert.equal(retry.body.duplicate, true);
-    const storedPayment = await payments.findOneByOrFail({ id: payment.id });
-    assert.equal(storedPayment.status, 'paid');
-    assert.ok(storedPayment.paidAt);
-    webhookEventIds.push(eventId);
-    for (const [refundId, refundAmount] of [
-      [`evt_refund_partial_${testId}`, Math.floor(amount / 2)],
-      [`evt_refund_full_${testId}`, amount]
-    ] as const) {
-      const refund = await sendEvent(refundId, 'charge.refunded', {
-        id: `ch_test_${testId}`,
-        object: 'charge',
-        amount,
-        amount_refunded: refundAmount,
-        currency: 'usd',
-        payment_intent: `pi_test_${testId}`
-      });
-      assert.equal(refund.response.status, 200);
-      webhookEventIds.push(refundId);
-    }
-    const refundedPayment = await payments.findOneByOrFail({ id: payment.id });
-    assert.equal(refundedPayment.status, 'refunded');
-    assert.equal(refundedPayment.refundedAmount, amount);
-    return payment.id;
-  } finally {
-    ENV.paymentMode = previousMode;
-    ENV.stripeSecretKey = previousSecretKey;
-    ENV.stripeWebhookSecret = previousWebhookSecret;
-  }
 }
 
 function json(tokenValue: string | undefined, body: unknown, method = 'POST'): RequestInit {
@@ -194,9 +96,6 @@ after(async () => {
     }
     if (globalSettingsChangeIds.length) {
       await AppDataSource.getRepository(GlobalSettingsChange).delete(globalSettingsChangeIds);
-    }
-    if (webhookEventIds.length) {
-      await AppDataSource.getRepository(PaymentWebhookEvent).delete(webhookEventIds);
     }
     if (accountingPaymentIds.length) {
       await AppDataSource.getRepository(Payment).delete(accountingPaymentIds);
@@ -815,9 +714,8 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
         provider: 'mock',
         environment: 'mock',
         status: PaymentStatus.FAILED,
-        stripeSessionId: null,
-        stripePaymentIntentId: null,
         providerReference: `page_${testId}_${index}`,
+        providerTransactionId: null,
         amount: 100,
         refundedAmount: 0,
         currency: 'usd',
@@ -832,16 +730,16 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
       headers: { authorization: `Bearer ${adminToken}` }
     });
     const dopNetBefore = beforeDopAccounting.body.providerTotals
-      .find((total: { currency: string }) => total.currency === 'dop')?.netAmount || 0;
+      .find((total: { currency: string; provider: string; environment: string }) =>
+        total.currency === 'dop' && total.provider === 'azul' && total.environment === 'test')?.netAmount || 0;
     const dopPayment = await paymentRepository.save(paymentRepository.create({
       applicationId,
       userId,
-      provider: 'stripe',
+      provider: 'azul',
       environment: 'test',
       status: PaymentStatus.PAID,
-      stripeSessionId: `cs_test_dop_${testId}`,
-      stripePaymentIntentId: null,
-      providerReference: `cs_test_dop_${testId}`,
+      providerReference: `azul_test_dop_${testId}`,
+      providerTransactionId: null,
       amount: 63379,
       refundedAmount: 0,
       currency: 'dop',
@@ -871,7 +769,7 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
       headers: { authorization: `Bearer ${adminToken}` }
     });
     assert.equal(mockAccounting.response.status, 200);
-    assert.ok(mockAccounting.body.recentPayments.every((payment: { provider: string }) => payment.provider === 'stripe'));
+    assert.ok(mockAccounting.body.recentPayments.every((payment: { provider: string }) => payment.provider === 'mock'));
     const invalidAccountingDates = await request('/admin/accounting?dateFrom=2026-12-31&dateTo=2026-12-01', {
       headers: { authorization: `Bearer ${adminToken}` }
     });
@@ -882,15 +780,17 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
       false
     );
     const usdTotalsBefore = accountingBeforePayments.body.providerTotals
-      .find((total: { currency: string }) => total.currency === 'usd');
+      .find((total: { currency: string; provider: string; environment: string }) =>
+        total.currency === 'usd' && total.provider === 'mock' && total.environment === 'mock');
     assert.equal(
-      accountingBeforePayments.body.providerTotals.find((total: { currency: string }) => total.currency === 'dop').netAmount,
+      accountingBeforePayments.body.providerTotals.find((total: { currency: string; provider: string; environment: string }) =>
+        total.currency === 'dop' && total.provider === 'azul' && total.environment === 'test').netAmount,
       dopNetBefore + 63379
     );
 
     const checkout = await request(`/payments/applications/${applicationId}/checkout`, json(token, {}));
     assert.equal(checkout.response.status, 200);
-    assert.equal(checkout.body.provider, 'stripe');
+    assert.equal(checkout.body.provider, 'mock');
     assert.equal(checkout.body.amount, testPriceCents);
     const firstPaymentId = new URL(checkout.body.url).searchParams.get('payment');
     assert.ok(firstPaymentId);
@@ -967,29 +867,15 @@ test('auth, case workflow, documents, payment lifecycle and administration', asy
     const accounting = await request('/admin/accounting', { headers: { authorization: `Bearer ${adminToken}` } });
     assert.equal(accounting.response.status, 200);
     assert.equal(
-      accounting.body.providerTotals.find((total: { currency: string }) => total.currency === 'usd').netAmount,
-      usdTotalsBefore.netAmount + testPriceCents
+      accounting.body.providerTotals.find((total: { currency: string; provider: string; environment: string }) =>
+        total.currency === 'usd' && total.provider === 'mock' && total.environment === 'mock').netAmount,
+      (usdTotalsBefore?.netAmount || 0) + testPriceCents
     );
     assert.ok(accounting.body.recentPayments.some((payment: { applicationNumber: string }) => payment.applicationNumber === submitted.body.applicationNumber));
 
-    const usdBeforeWebhook = accounting.body.providerTotals
-      .find((total: { currency: string }) => total.currency === 'usd');
-    const webhookPaymentId = await exerciseSignedStripeWebhook(testPriceCents);
-    assert.ok(webhookPaymentId);
-    const refundedAccounting = await request('/admin/accounting', { headers: { authorization: `Bearer ${adminToken}` } });
-    const usdTotalsAfterWebhook = refundedAccounting.body.providerTotals.find((total: { currency: string }) => total.currency === 'usd');
-    assert.equal(usdTotalsAfterWebhook.grossAmount, usdBeforeWebhook.grossAmount + testPriceCents);
-    assert.equal(usdTotalsAfterWebhook.refundedAmount, usdBeforeWebhook.refundedAmount + testPriceCents);
-    assert.equal(usdTotalsAfterWebhook.netAmount, usdBeforeWebhook.netAmount);
-  } else if (!ENV.stripeSecretKey) {
-    const checkout = await request(`/payments/applications/${applicationId}/checkout`, json(token, {}));
-    assert.equal(checkout.response.status, 503);
   }
-  const webhook = await request('/payments/webhook', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-  assert.equal(
-    webhook.response.status,
-    ENV.paymentMode === 'mock' ? 404 : ENV.stripeWebhookSecret ? 400 : 503
-  );
+  const invalidAzulReturn = await request('/payments/azul/return');
+  assert.equal(invalidAzulReturn.response.status, 400);
 
   const message = await request(`/applications/${applicationId}/messages`, json(token, { message: 'Please review my case.' }));
   assert.equal(message.response.status, 201);

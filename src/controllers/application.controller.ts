@@ -1,7 +1,6 @@
 import { Request, Response } from 'express';
 import { unlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import Stripe from 'stripe';
 import { AppDataSource } from '../config/database.js';
 import { ENV } from '../config/env.js';
 import { IsNull } from 'typeorm';
@@ -15,7 +14,6 @@ import { ApplicationNote } from '../models/application-note.entity.js';
 import { ApplicationRequirement } from '../models/application-requirement.entity.js';
 import { Payment, PaymentStatus } from '../models/payment.entity.js';
 import { ProfileAssessment } from '../models/profile-assessment.entity.js';
-import { stripeClient, validateStripeSession } from '../services/stripe-payment.js';
 import { notifyApplicationSubmitted } from '../services/notification-email.service.js';
 import {
   findOpenApplication,
@@ -44,33 +42,6 @@ function dateValue(value: unknown): Date | null {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const date = new Date(`${value}T00:00:00Z`);
   return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? null : date;
-}
-
-async function expireStripeSession(
-  stripe: Stripe,
-  payment: Payment
-): Promise<'closed' | 'paid' | 'in-progress'> {
-  let session = await stripe.checkout.sessions.retrieve(payment.stripeSessionId!);
-  validateStripeSession(session, payment);
-  if (session.payment_status === 'paid') return 'paid';
-
-  if (session.status === 'open') {
-    try {
-      session = await stripe.checkout.sessions.expire(session.id);
-    } catch (error) {
-      const latest = await stripe.checkout.sessions.retrieve(session.id);
-      validateStripeSession(latest, payment);
-      if (
-        latest.status !== 'expired'
-        && !(latest.status === 'complete' && payment.status === PaymentStatus.FAILED)
-      ) throw error;
-      session = latest;
-    }
-  }
-
-  if (session.status === 'expired') return 'closed';
-  if (session.status === 'complete' && payment.status === PaymentStatus.FAILED) return 'closed';
-  return 'in-progress';
 }
 
 function guestDraftData(body: unknown): { destination: string; program: string; formData: Record<string, unknown> } | null {
@@ -340,30 +311,12 @@ export class ApplicationController {
       return res.status(409).json({ error: 'An application with a completed payment cannot be deleted' });
     }
 
-    const stripePayments = initialPayments.filter(payment =>
-      payment.provider === 'stripe' && payment.stripeSessionId
-    );
-    const closedSessionIds = new Set<string>();
-    if (stripePayments.length) {
-      if (!ENV.stripeSecretKey) {
-        return res.status(503).json({ error: 'Payments are not currently available to safely close this session' });
-      }
-      const stripe = stripeClient();
-      for (const payment of stripePayments) {
-        try {
-          const result = await expireStripeSession(stripe, payment);
-          if (result === 'paid') {
-            return res.status(409).json({ error: 'This application has already been paid and cannot be deleted' });
-          }
-          if (result === 'in-progress') {
-            return res.status(409).json({ error: 'The payment is still processing and this application cannot be deleted yet' });
-          }
-          closedSessionIds.add(payment.stripeSessionId!);
-        } catch (error) {
-          console.error('[APPLICATION DELETE CHECKOUT]', error);
-          return res.status(502).json({ error: 'The payment session could not be safely closed. Please try again.' });
-        }
-      }
+    if (initialPayments.some(payment =>
+      payment.provider === 'azul' && payment.status === PaymentStatus.PENDING && payment.providerReference
+    )) {
+      return res.status(409).json({
+        error: 'An AZUL payment attempt is still open. Wait for its result before deleting this application.'
+      });
     }
 
     const result = await AppDataSource.transaction(async manager => {
@@ -387,10 +340,8 @@ export class ApplicationController {
         payment.status === PaymentStatus.PAID || payment.status === PaymentStatus.REFUNDED
       )) return { kind: 'paid' as const };
       if (payments.some(payment =>
-        payment.provider === 'stripe'
-        && payment.stripeSessionId
-        && !closedSessionIds.has(payment.stripeSessionId)
-      )) return { kind: 'checkout-changed' as const };
+        payment.provider === 'azul' && payment.status === PaymentStatus.PENDING && payment.providerReference
+      )) return { kind: 'checkout-open' as const };
 
       const documents = await manager.getRepository(ApplicationDocument).find({
         where: { applicationId },
@@ -414,8 +365,10 @@ export class ApplicationController {
     if (result.kind === 'paid') {
       return res.status(409).json({ error: 'An application with a completed payment cannot be deleted' });
     }
-    if (result.kind === 'checkout-changed') {
-      return res.status(409).json({ error: 'The payment checkout changed. Retry the deletion to close it safely.' });
+    if (result.kind === 'checkout-open') {
+      return res.status(409).json({
+        error: 'An AZUL payment attempt is still open. Wait for its result before deleting this application.'
+      });
     }
 
     let fileCleanupFailed = false;

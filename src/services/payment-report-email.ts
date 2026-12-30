@@ -22,7 +22,7 @@ interface PaymentReportEmailInput {
 }
 
 export function isPaymentReportEligible(payment: Pick<Payment, 'provider' | 'environment' | 'status'>): boolean {
-  return payment.provider === 'stripe'
+  return payment.provider === 'azul'
     && payment.environment === 'live'
     && payment.status === PaymentStatus.PAID;
 }

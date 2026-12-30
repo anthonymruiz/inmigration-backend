@@ -17,11 +17,10 @@
     "express": "^5.1.0",
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.2",
-    "mysql2": "^3.14.1",
     "multer": "^2.0.1",
+    "mysql2": "^3.14.1",
     "nodemailer": "^7.0.3",
     "reflect-metadata": "^0.2.2",
-    "stripe": "^18.3.0",
     "typeorm": "^0.3.25"
   },
   "devDependencies": {
@@ -29,8 +28,8 @@
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.1",
     "@types/jsonwebtoken": "^9.0.9",
-    "@types/node": "^22.15.3",
     "@types/multer": "^1.4.12",
+    "@types/node": "^22.15.3",
     "@types/nodemailer": "^6.4.17",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3"

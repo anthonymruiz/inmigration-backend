@@ -8,7 +8,6 @@ import { Payment } from '../models/payment.entity.js';
 import { ApplicationDocument } from '../models/application-document.entity.js';
 import { ApplicationMessage } from '../models/application-message.entity.js';
 import { ApplicationAppointment } from '../models/application-appointment.entity.js';
-import { PaymentWebhookEvent } from '../models/payment-webhook-event.entity.js';
 import { GlobalSettings } from '../models/global-settings.entity.js';
 import { GlobalSettingsChange } from '../models/global-settings-change.entity.js';
 import { ProfileAssessment } from '../models/profile-assessment.entity.js';
@@ -27,7 +26,7 @@ export const AppDataSource = new DataSource({
   synchronize: ENV.nodeEnv === 'development',
   migrationsRun: true,
   entities: [
-    User, EmailOtp, WorkVisaApplication, Payment, PaymentWebhookEvent, GlobalSettings, GlobalSettingsChange,
+    User, EmailOtp, WorkVisaApplication, Payment, GlobalSettings, GlobalSettingsChange,
     ApplicationDocument, ApplicationMessage, ApplicationAppointment, ProfileAssessment, ApplicationAuditEvent,
     ApplicationRequirement, ApplicationNote, PasswordResetToken
   ],

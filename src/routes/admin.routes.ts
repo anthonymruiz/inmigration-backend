@@ -117,7 +117,7 @@ router.get('/users/:id', async (req, res) => {
   return res.json({
     ...user,
     applications,
-    payments: payments.map(payment => ({ ...payment, provider: 'stripe' })),
+    payments,
     assessments
   });
 });
@@ -778,7 +778,7 @@ router.get('/accounting', async (_req, res) => {
   const provider = typeof _req.query.provider === 'string' ? _req.query.provider.trim().toLowerCase() : '';
   const search = typeof _req.query.search === 'string' ? _req.query.search.trim() : '';
   const allowedStatuses = new Set(['pending', 'paid', 'failed', 'refunded']);
-  const allowedProviders = new Set(['stripe', 'mock']);
+  const allowedProviders = new Set(['azul', 'mock', 'legacy']);
   if (status && status !== 'all' && !allowedStatuses.has(status)) {
     return res.status(400).json({ error: 'Invalid payment status' });
   }
@@ -791,6 +791,7 @@ router.get('/accounting', async (_req, res) => {
     if (dateFrom) query.andWhere('payment.createdAt >= :dateFrom', { dateFrom: `${dateFrom} 00:00:00` });
     if (dateTo) query.andWhere('payment.createdAt <= :dateTo', { dateTo: `${dateTo} 23:59:59` });
     if (status && status !== 'all') query.andWhere('payment.status = :status', { status });
+    if (provider && provider !== 'all') query.andWhere('payment.provider = :provider', { provider });
     if (search) {
       query.leftJoin(WorkVisaApplication, 'applicationFilter', 'BINARY applicationFilter.id = BINARY payment.applicationId');
       query.leftJoin(User, 'userFilter', 'BINARY userFilter.id = BINARY payment.userId');
@@ -803,6 +804,8 @@ router.get('/accounting', async (_req, res) => {
   };
   const totalsQuery = applyFilters(payments.createQueryBuilder('payment')
     .select('payment.currency', 'currency')
+    .addSelect('payment.provider', 'provider')
+    .addSelect('payment.environment', 'environment')
     .addSelect(
       `SUM(CASE WHEN payment.status IN ('${PaymentStatus.PAID}', '${PaymentStatus.REFUNDED}') THEN 1 ELSE 0 END)`,
       'paidCount'
@@ -820,14 +823,16 @@ router.get('/accounting', async (_req, res) => {
       `SUM(CASE WHEN payment.status = '${PaymentStatus.FAILED}' THEN 1 ELSE 0 END)`,
       'failedCount'
     )
-    .groupBy('payment.currency'));
+    .groupBy('payment.provider')
+    .addGroupBy('payment.environment')
+    .addGroupBy('payment.currency'));
   const totals = await totalsQuery.getRawMany();
   const providerTotals = totals.map(total => {
     const grossAmount = Number(total?.grossAmount || 0);
     const refundedAmount = Number(total?.refundedAmount || 0);
     return {
-      provider: 'stripe',
-      environment: 'live',
+      provider: String(total.provider),
+      environment: String(total.environment),
       currency: String(total.currency),
       paidCount: Number(total?.paidCount || 0),
       grossAmount,
@@ -863,11 +868,7 @@ router.get('/accounting', async (_req, res) => {
     .offset((page - 1) * adminAccountingPageSize)
     .limit(adminAccountingPageSize)
     .getRawMany();
-  const recentPayments = recentPaymentsRows.map(payment => ({
-    ...payment,
-    provider: 'stripe',
-    environment: 'live'
-  }));
+  const recentPayments = recentPaymentsRows;
   return res.json({
     providerTotals,
     recentPayments,

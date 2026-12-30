@@ -9,8 +9,10 @@ export enum PaymentStatus {
 
 export type PaymentEnvironment = 'test' | 'live' | 'mock';
 export type PaymentReportEmailStatus = 'pending' | 'sent' | 'failed' | 'not_required';
+export type PaymentProvider = 'azul' | 'mock' | 'legacy';
 
 @Index('IDX_payments_provider_status_paid_at', ['provider', 'status', 'paidAt'])
+@Index('UQ_payments_provider_reference', ['provider', 'providerReference'], { unique: true })
 @Entity('payments')
 export class Payment {
   @PrimaryGeneratedColumn('uuid')
@@ -22,8 +24,8 @@ export class Payment {
   @Column({ type: 'varchar' })
   userId!: string;
 
-  @Column({ type: 'varchar', length: 16, default: 'stripe' })
-  provider!: 'stripe' | 'mock';
+  @Column({ type: 'varchar', length: 16, default: 'azul' })
+  provider!: PaymentProvider;
 
   @Column({ type: 'varchar', length: 8, default: 'live' })
   environment!: PaymentEnvironment;
@@ -32,13 +34,10 @@ export class Payment {
   status!: PaymentStatus;
 
   @Column({ type: 'varchar', nullable: true })
-  stripeSessionId!: string | null;
-
-  @Column({ type: 'varchar', nullable: true })
-  stripePaymentIntentId!: string | null;
-
-  @Column({ type: 'varchar', nullable: true })
   providerReference!: string | null;
+
+  @Column({ type: 'varchar', nullable: true })
+  providerTransactionId!: string | null;
 
   @Column({ type: 'int' })
   amount!: number;

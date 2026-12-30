@@ -3,12 +3,12 @@ import { test } from 'node:test';
 import { PaymentStatus } from '../models/payment.entity.js';
 import { buildPaymentReportEmail, isPaymentReportEligible } from '../services/payment-report-email.js';
 
-test('payment report emails are eligible only for paid live Stripe transactions', () => {
-  const paidLiveStripe = { provider: 'stripe', environment: 'live', status: PaymentStatus.PAID } as const;
-  assert.equal(isPaymentReportEligible(paidLiveStripe), true);
-  assert.equal(isPaymentReportEligible({ ...paidLiveStripe, environment: 'test' }), false);
-  assert.equal(isPaymentReportEligible({ ...paidLiveStripe, provider: 'mock' }), false);
-  assert.equal(isPaymentReportEligible({ ...paidLiveStripe, status: PaymentStatus.PENDING }), false);
+test('payment report emails are eligible only for paid live AZUL transactions', () => {
+  const paidLiveAzul = { provider: 'azul', environment: 'live', status: PaymentStatus.PAID } as const;
+  assert.equal(isPaymentReportEligible(paidLiveAzul), true);
+  assert.equal(isPaymentReportEligible({ ...paidLiveAzul, environment: 'test' }), false);
+  assert.equal(isPaymentReportEligible({ ...paidLiveAzul, provider: 'mock' }), false);
+  assert.equal(isPaymentReportEligible({ ...paidLiveAzul, status: PaymentStatus.PENDING }), false);
 });
 
 test('payment report email includes a localized receipt without trusting HTML input', () => {

@@ -5,7 +5,6 @@ import authRoutes from './routes/auth.routes.js';
 import adminRoutes from './routes/admin.routes.js';
 import applicationRoutes from './routes/application.routes.js';
 import paymentRoutes from './routes/payment.routes.js';
-import { PaymentController } from './controllers/payment.controller.js';
 import documentRoutes from './routes/document.routes.js';
 import caseworkRoutes from './routes/casework.routes.js';
 import publicTrackingRoutes from './routes/public-tracking.routes.js';
@@ -17,9 +16,6 @@ export function createApp() {
   const app = express();
   app.use(helmet({ crossOriginResourcePolicy: false }));
   app.use(cors());
-  app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), (req, res) =>
-    new PaymentController().webhook(req, res)
-  );
   app.use(express.json());
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
   app.get('/api/ready', async (_req, res) => {
